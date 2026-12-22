@@ -1,14 +1,19 @@
 {
-  "name": "ai-worker",
-  "version": "1.0.0",
-  "description": "Cloudflare Worker AI assistant migrated to git repository.",
+  "name": "superjeffc-resume",
+  "version": "2.0.0",
+  "description": "Edge-native multi-agent Résumé Optimizer hosted at resume.superjeffc.com, powered by Cloudflare Workers and Vertex AI Gemini.",
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "cf-typegen": "wrangler types",
+    "type-check": "tsc --noEmit",
+    "test": "vitest run"
   },
   "devDependencies": {
+    "@types/node": "^26.6.12",
     "typescript": "^7.0.2",
+    "vitest": "^3.2.4",
     "wrangler": "^4.163.0"
   },
   "dependencies": {

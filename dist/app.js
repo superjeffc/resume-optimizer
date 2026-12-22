@@ -1,7 +1,51 @@
 // Compute API URL dynamically based on environment
-const API_URL = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1' 
-  ? 'http://localhost:8787/' 
-  : '/api/';
+const API_URL =
+  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') &&
+  window.location.port !== '8787'
+    ? 'http://localhost:8787/api/'
+    : '/api/';
+
+// Register PWA service worker and optional install prompt
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch((err) => {
+      console.warn('Service worker registration failed:', err);
+    });
+  });
+}
+
+let deferredInstallPrompt = null;
+const pwaInstallBtn = document.getElementById('pwa-install-btn');
+window.addEventListener('beforeinstallprompt', (event) => {
+  event.preventDefault();
+  deferredInstallPrompt = event;
+  if (pwaInstallBtn) {
+    pwaInstallBtn.classList.remove('hidden');
+    pwaInstallBtn.classList.add('inline-flex');
+  }
+});
+
+if (pwaInstallBtn) {
+  pwaInstallBtn.addEventListener('click', async () => {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    try {
+      await deferredInstallPrompt.userChoice;
+    } finally {
+      deferredInstallPrompt = null;
+      pwaInstallBtn.classList.add('hidden');
+      pwaInstallBtn.classList.remove('inline-flex');
+    }
+  });
+}
+
+window.addEventListener('appinstalled', () => {
+  deferredInstallPrompt = null;
+  if (pwaInstallBtn) {
+    pwaInstallBtn.classList.add('hidden');
+    pwaInstallBtn.classList.remove('inline-flex');
+  }
+});
 
 // DOM Elements
 const uploadCard = document.getElementById('upload-card');
@@ -141,7 +185,24 @@ function updateProgressUI(event) {
     return;
   }
 
-  if (event.stage || event.completedAgents !== undefined || event.completedStages) {
+  if (Array.isArray(event.activeStages) || Array.isArray(event.completedStages)) {
+    const activeSet = new Set(Array.isArray(event.activeStages) ? event.activeStages : []);
+    const completedSet = new Set(Array.isArray(event.completedStages) ? event.completedStages : []);
+    const domStages = PIPELINE_STAGES.filter(s => document.getElementById(`step-${s.id}`));
+
+    domStages.forEach((stage) => {
+      if (activeSet.has(stage.id)) {
+        setStageState(stage.id, 'running');
+      } else if (completedSet.has(stage.id)) {
+        setStageState(stage.id, 'done');
+      } else {
+        setStageState(stage.id, 'waiting');
+      }
+    });
+    return;
+  }
+
+  if (event.stage || event.completedAgents !== undefined) {
     const isDone = typeof event.stage === 'string' && event.stage.endsWith('_done');
     const stageKey = typeof event.stage === 'string' ? event.stage.replace('_done', '') : '';
 
@@ -170,15 +231,11 @@ function updateProgressUI(event) {
       else if (currentIndex !== -1 && domStages.findIndex(s => s.id === stage.id) < currentIndex) {
         setStageState(stage.id, 'done');
       }
-      // 4. Check if explicitly reported in completedStages array
-      else if (event.completedStages && Array.isArray(event.completedStages) && event.completedStages.includes(stage.id)) {
-        setStageState(stage.id, 'done');
-      }
-      // 5. Check if completedAgents count covers this subagent
+      // 4. Check if completedAgents count covers this subagent
       else if (event.completedAgents !== undefined && subIdx < event.completedAgents) {
         setStageState(stage.id, 'done');
       }
-      // 6. Otherwise still waiting
+      // 5. Otherwise still waiting
       else {
         setStageState(stage.id, 'waiting');
       }
@@ -403,6 +460,9 @@ analyzeBtn.addEventListener('click', async () => {
     const postUrl = new URL(API_URL, window.location.origin);
     const response = await fetch(postUrl.toString(), {
       method: 'POST',
+      headers: {
+        'Accept': 'application/x-ndjson'
+      },
       body: formData
     });
 
@@ -430,6 +490,33 @@ analyzeBtn.addEventListener('click', async () => {
       const decoder = new TextDecoder('utf-8');
       let buffer = '';
 
+      const processNdjsonLine = async (rawLine) => {
+        const trimmed = rawLine.trim();
+        if (!trimmed) return;
+        let parsed;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch (e) {
+          return;
+        }
+
+        if (parsed.type === 'ping') {
+          return;
+        } else if (parsed.type === 'progress') {
+          updateProgressUI(parsed);
+        } else if (parsed.type === 'complete') {
+          updateProgressUI({
+            status: 'complete',
+            percent: 100,
+            message: 'Optimization complete! Finalizing optimized résumé...'
+          });
+          await new Promise(resolve => setTimeout(resolve, 800));
+          data = parsed;
+        } else if (parsed.type === 'error') {
+          throw new Error(parsed.error || 'Agent evaluation failed.');
+        }
+      };
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -439,29 +526,12 @@ analyzeBtn.addEventListener('click', async () => {
         buffer = lines.pop(); // keep last partial line in buffer
 
         for (const line of lines) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          let parsed;
-          try {
-            parsed = JSON.parse(trimmed);
-          } catch (e) {
-            continue;
-          }
-
-          if (parsed.type === 'progress') {
-            updateProgressUI(parsed);
-          } else if (parsed.type === 'complete') {
-            updateProgressUI({
-              status: 'complete',
-              percent: 100,
-              message: 'Optimization complete! Finalizing optimized résumé...'
-            });
-            await new Promise(resolve => setTimeout(resolve, 800));
-            data = parsed;
-          } else if (parsed.type === 'error') {
-            throw new Error(parsed.error || 'Agent evaluation failed.');
-          }
+          await processNdjsonLine(line);
         }
+      }
+
+      if (buffer && buffer.trim()) {
+        await processNdjsonLine(buffer);
       }
 
       if (!data) {

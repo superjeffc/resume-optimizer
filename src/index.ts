@@ -8,55 +8,98 @@ import {
   getEditorSystemPrompt,
   getEditorUserPrompt,
   getValidatorSystemPrompt,
-  getValidatorUserPrompt
+  getValidatorUserPrompt,
 } from "./prompts";
+import {
+  callVertexGeminiText,
+  extractResumeMarkdownWithVertexAi,
+  getVertexAiConfig,
+  getVertexAiDiagnostics,
+  isVertexAiConfigured,
+  type VertexAiConfig,
+} from "./vertex-ai";
 
-export interface Env {
-  AI: any;
-  API_SECRET: string;
-  CF_CLIENT_ID?: string;
-  CF_CLIENT_SECRET?: string;
+interface SecretEnv {
+  VERTEX_AI_CREDENTIALS_JSON?: string;
+  VERTEX_AI_API_KEY?: string;
+  VERTEX_AI_PROJECT?: string;
 }
 
-async function callAgyBridge(env: Env, systemPrompt: string, userPrompt: string): Promise<string> {
-  const maxRetries = 3;
-  let attempt = 0;
-
-  while (attempt < maxRetries) {
-    attempt++;
-    const bridgeResponse = await fetch("https://agy.superjeffc.com/execute", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${env.API_SECRET || ""}`,
-        "CF-Access-Client-Id": env.CF_CLIENT_ID || "",
-        "CF-Access-Client-Secret": env.CF_CLIENT_SECRET || ""
-      },
-      body: JSON.stringify({ systemPrompt, userPrompt })
-    });
-
-    if (bridgeResponse.ok) {
-      return await bridgeResponse.text();
-    }
-
-    const status = bridgeResponse.status;
-    const errText = await bridgeResponse.text();
-
-    if ((status === 503 || status === 429 || status === 502 || status === 504) && attempt < maxRetries) {
-      const delayMs = attempt * 2000;
-      console.warn(`Bridge returned status ${status}. Retrying attempt ${attempt}/${maxRetries} in ${delayMs}ms... Error: ${errText}`);
-      await new Promise(resolve => setTimeout(resolve, delayMs));
-      continue;
-    }
-
-    throw new Error(`Bridge returned status ${status}: ${errText}`);
+declare global {
+  namespace Cloudflare {
+    interface Env extends SecretEnv {}
   }
+  interface Env extends SecretEnv {}
+}
 
-  throw new Error("Bridge request failed after maximum retries");
+const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
+const MAX_JOB_DESC_LENGTH = 10_000;
+const STREAM_KEEPALIVE_INTERVAL_MS = 12_000;
+
+const CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Accept",
+  "Access-Control-Max-Age": "86400",
+};
+
+const RESUME_KEYWORDS = [
+  "experience",
+  "work",
+  "employment",
+  "history",
+  "professional",
+  "education",
+  "university",
+  "college",
+  "school",
+  "academic",
+  "skills",
+  "technologies",
+  "tools",
+  "languages",
+  "contact",
+  "email",
+  "phone",
+  "address",
+  "linkedin",
+  "github",
+  "projects",
+  "summary",
+];
+
+const DELIMITER_REGEX = /(?:#|\*|_)*\s*={3,}\s*REWRITTEN RESUME\s*={3,}\s*(?:#|\*|_)*/i;
+
+class ClientInputError extends Error {
+  readonly statusCode: number;
+
+  constructor(message: string, statusCode = 422) {
+    super(message);
+    this.name = "ClientInputError";
+    this.statusCode = statusCode;
+  }
+}
+
+export interface ProgressUpdate {
+  stage: string;
+  completedAgents: number;
+  totalAgents: number;
+  activeStages?: string[];
+  completedStages?: string[];
+  agentName?: string;
+  message: string;
+  percent: number;
+}
+
+export interface OptimizationResult {
+  critique: string;
+  extractedTextLength: number;
+  targetPageCount: number;
+  model: string;
 }
 
 // Helper to find index of a byte array inside another byte array
-function indexOf(arr: Uint8Array, subarr: Uint8Array, start = 0): number {
+function indexOfBytes(arr: Uint8Array, subarr: Uint8Array, start = 0): number {
   const limit = arr.length - subarr.length;
   for (let i = start; i <= limit; i++) {
     let match = true;
@@ -72,46 +115,46 @@ function indexOf(arr: Uint8Array, subarr: Uint8Array, start = 0): number {
 }
 
 // Extract raw JPEG bytes from PDF /DCTDecode streams for scanned PDF OCR fallback
-function extractJpegsFromPdf(pdfBuffer: ArrayBuffer): Uint8Array[] {
+export function extractJpegsFromPdf(pdfBuffer: ArrayBuffer): Uint8Array<ArrayBuffer>[] {
   const view = new Uint8Array(pdfBuffer);
-  const jpegs: Uint8Array[] = [];
-  
+  const jpegs: Uint8Array<ArrayBuffer>[] = [];
+
   const searchBytes = new TextEncoder().encode("/DCTDecode");
   const streamBytes = new TextEncoder().encode("stream");
   const endstreamBytes = new TextEncoder().encode("endstream");
-  
+
   let pos = 0;
   while (true) {
-    const dctIndex = indexOf(view, searchBytes, pos);
+    const dctIndex = indexOfBytes(view, searchBytes, pos);
     if (dctIndex === -1) break;
-    
-    const streamIndex = indexOf(view, streamBytes, dctIndex);
-    if (streamIndex === -1 || (streamIndex - dctIndex) > 1000) {
+
+    const streamIndex = indexOfBytes(view, streamBytes, dctIndex);
+    if (streamIndex === -1 || streamIndex - dctIndex > 1000) {
       pos = dctIndex + searchBytes.length;
       continue;
     }
-    
+
     let streamStart = streamIndex + 6;
     if (view[streamStart] === 13) streamStart++; // \r
     if (view[streamStart] === 10) streamStart++; // \n
-    
-    const endstreamIndex = indexOf(view, endstreamBytes, streamStart);
+
+    const endstreamIndex = indexOfBytes(view, endstreamBytes, streamStart);
     if (endstreamIndex === -1) break;
-    
+
     const jpegBytes = view.slice(streamStart, endstreamIndex);
-    
-    if (jpegBytes[0] === 0xFF && jpegBytes[1] === 0xD8) {
+
+    if (jpegBytes[0] === 0xff && jpegBytes[1] === 0xd8) {
       jpegs.push(jpegBytes);
     }
-    
+
     pos = endstreamIndex + 9;
   }
-  
+
   return jpegs;
 }
 
 // Inspect document markdown structure and count pages that actually contain non-empty text content
-function getNonEmptyPageCount(resumeMarkdown: string): number {
+export function getNonEmptyPageCount(resumeMarkdown: string): number {
   const pages = resumeMarkdown.split(/(?:###\s*Page\s+\d+|---\s*PAGE\s+\d+\s*---)/i);
   if (pages.length <= 1) {
     return resumeMarkdown.trim().length > 100 ? 1 : 0;
@@ -119,14 +162,8 @@ function getNonEmptyPageCount(resumeMarkdown: string): number {
   let nonEmptyCount = 0;
   for (let i = 1; i < pages.length; i++) {
     const pageText = pages[i].trim();
-    // Strip out markdown formatting and blank spaces to isolate alphanumeric character length
     const cleaned = pageText.replace(/[#\-\*\s\n\r]/g, "");
-    
-    // Page 1 is active if it has basic text (> 50 chars). 
-    // Subsequent pages require a substantial content volume (> 150 chars, approx 2 lines) 
-    // to justify a separate page; otherwise, they are treated as spills to be merged.
-    const minChars = (i === 1) ? 50 : 150;
-    
+    const minChars = i === 1 ? 50 : 150;
     if (cleaned.length > minChars) {
       nonEmptyCount++;
     }
@@ -134,268 +171,340 @@ function getNonEmptyPageCount(resumeMarkdown: string): number {
   return nonEmptyCount > 0 ? nonEmptyCount : 1;
 }
 
-export interface ProgressUpdate {
-  stage: string;
-  completedAgents: number;
-  totalAgents: number;
-  agentName?: string;
-  message: string;
-  percent: number;
+export function isLegibleResumeText(text: string): {
+  valid: boolean;
+  isParserWarning: boolean;
+  hasResumeKeywords: boolean;
+} {
+  const trimmed = text.trim();
+  const lower = trimmed.toLowerCase();
+  const isParserWarning =
+    lower.includes("empty of text content") ||
+    lower.includes("no text found") ||
+    lower.includes("keyword gap");
+  const hasResumeKeywords = RESUME_KEYWORDS.some((keyword) => lower.includes(keyword));
+  const valid = trimmed.length >= 150 && !isParserWarning && hasResumeKeywords;
+  return { valid, isParserWarning, hasResumeKeywords };
 }
 
-async function executeOptimization(
-  env: Env,
-  fileEntry: File,
-  isPdf: boolean,
-  jobDescription: string,
-  onProgress?: (update: ProgressUpdate) => Promise<void>
-): Promise<{ critique: string; extractedTextLength: number; targetPageCount: number }> {
-  const totalAgents = jobDescription ? 5 : 4;
-  let completedAgents = 0;
+function cleanHtmlBlock(rawHtml: string): string {
+  return rawHtml
+    .trim()
+    .replace(/^```(?:html)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+}
+
+function inferImageMimeType(fileEntry: File): string {
+  if (fileEntry.type && fileEntry.type.startsWith("image/")) {
+    return fileEntry.type;
+  }
+  const lower = (fileEntry.name || "").toLowerCase();
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".webp")) return "image/webp";
+  return "image/jpeg";
+}
+
+function parsePdfPageCountMetadata(pdfBuffer: ArrayBuffer): number {
+  try {
+    const decoder = new TextDecoder("ascii");
+    const text = decoder.decode(new Uint8Array(pdfBuffer));
+    const pagesMatches = [...text.matchAll(/\/Type\s*\/Pages[\s\S]*?\/Count\s+(\d+)/g)];
+    if (pagesMatches.length > 0) {
+      let pagesVal = 1;
+      for (const match of pagesMatches) {
+        const count = parseInt(match[1], 10);
+        if (count > 0 && count < 20) {
+          pagesVal = count;
+        }
+      }
+      return pagesVal;
+    }
+    const pageMatches = text.match(/\/Type\s*\/Page\b/g);
+    if (pageMatches && pageMatches.length > 0 && pageMatches.length < 20) {
+      return pageMatches.length;
+    }
+  } catch (pdfErr) {
+    console.warn("Failed to parse PDF binary page count:", pdfErr);
+  }
+  return 1;
+}
+
+function extractConversionMarkdown(result: ConversionResponse | undefined): string {
+  if (!result) return "";
+  if (result.format === "markdown") {
+    return result.data || "";
+  }
+  if (result.format === "error") {
+    console.warn("Workers AI toMarkdown returned error:", result.error);
+  }
+  return "";
+}
+
+async function extractAndCalibrateResume(params: {
+  env: Env;
+  vertexConfig: VertexAiConfig;
+  fileEntry: File;
+  isPdf: boolean;
+  totalAgents: number;
+  onProgress?: (update: ProgressUpdate) => Promise<void>;
+  signal?: AbortSignal;
+}): Promise<{ resumeMarkdown: string; targetPageCount: number }> {
+  const { env, vertexConfig, fileEntry, isPdf, totalAgents, onProgress, signal } = params;
 
   if (onProgress) {
     await onProgress({
-      stage: 'extraction',
+      stage: "extraction",
       completedAgents: 0,
       totalAgents,
-      message: 'Extracting text and document structure...',
-      percent: 10
+      activeStages: ["extraction"],
+      completedStages: [],
+      message: "Extracting text and document structure...",
+      percent: 10,
     });
   }
 
-  // Convert to an ArrayBuffer and create a clean Blob
-  let fileBlob: Blob;
-  let targetPageCount = 1;
-  let pdfBuffer: ArrayBuffer | null = null;
+  const fileBuffer = await fileEntry.arrayBuffer();
+  const mimeType = isPdf ? "application/pdf" : inferImageMimeType(fileEntry);
+  const fileBlob = new Blob([fileBuffer], { type: mimeType });
+  let metadataPageCount = isPdf ? parsePdfPageCountMetadata(fileBuffer) : 1;
 
-  if (isPdf) {
-    pdfBuffer = await fileEntry.arrayBuffer();
-    fileBlob = new Blob([pdfBuffer], { type: 'application/pdf' });
-
-    // Extract page count directly from PDF binary metadata structure
-    try {
-      const decoder = new TextDecoder('ascii');
-      const view = new Uint8Array(pdfBuffer);
-      const text = decoder.decode(view);
-      
-      const pagesMatches = [...text.matchAll(/\/Type\s*\/Pages[\s\S]*?\/Count\s+(\d+)/g)];
-      if (pagesMatches.length > 0) {
-        let pagesVal = 1;
-        for (const match of pagesMatches) {
-          const count = parseInt(match[1], 10);
-          if (count > 0 && count < 20) {
-            pagesVal = count;
-          }
-        }
-        targetPageCount = pagesVal;
-      } else {
-        const pageMatches = text.match(/\/Type\s*\/Page\b/g);
-        if (pageMatches && pageMatches.length > 0 && pageMatches.length < 20) {
-          targetPageCount = pageMatches.length;
-        }
-      }
-      console.log(`Parsed actual PDF page count from binary metadata: ${targetPageCount}`);
-    } catch (pdfErr) {
-      console.warn("Failed to parse PDF binary page count:", pdfErr);
-    }
-  } else {
-    const imgBuffer = await fileEntry.arrayBuffer();
-    const fileType = fileEntry.type || 'image/jpeg';
-    fileBlob = new Blob([imgBuffer], { type: fileType });
-    targetPageCount = 1;
-  }
-
-  // Call env.AI.toMarkdown
+  // 1. Primary fast native conversion via Workers AI toMarkdown
   let resumeMarkdown = "";
-  try {
-    const conversionResult = await env.AI.toMarkdown([
-      {
-        name: fileEntry.name || (isPdf ? 'resume.pdf' : 'resume.jpg'),
-        blob: fileBlob
-      }
-    ]);
-    resumeMarkdown = conversionResult?.[0]?.data || "";
-  } catch (convErr: any) {
-    console.error("Native document conversion error:", convErr);
-    throw new Error(`Failed to extract text from file natively: ${convErr.message || convErr}`);
+  if (env.AI && typeof env.AI.toMarkdown === "function") {
+    try {
+      const conversionResult = await env.AI.toMarkdown([
+        {
+          name: fileEntry.name || (isPdf ? "resume.pdf" : "resume.jpg"),
+          blob: fileBlob,
+        },
+      ]);
+      resumeMarkdown = extractConversionMarkdown(conversionResult?.[0]);
+    } catch (convErr) {
+      console.warn("Workers AI toMarkdown failed; will try Gemini Vision fallback:", convErr);
+    }
   }
 
-  const isParserWarning = 
-    resumeMarkdown.toLowerCase().includes("empty of text content") || 
-    resumeMarkdown.toLowerCase().includes("no text found") ||
-    resumeMarkdown.toLowerCase().includes("keyword gap");
+  let check = isLegibleResumeText(resumeMarkdown);
 
-  const resumeKeywords = [
-    "experience", "work", "employment", "history", "professional", 
-    "education", "university", "college", "school", "academic",
-    "skills", "technologies", "tools", "languages", 
-    "contact", "email", "phone", "address", "linkedin", "github"
-  ];
-  let hasResumeKeywords = resumeKeywords.some(keyword => 
-    resumeMarkdown.toLowerCase().includes(keyword)
-  );
+  // 2. Multimodal OCR fallback via Vertex AI Gemini Vision (handles scanned PDFs & images cleanly)
+  if (!check.valid) {
+    if (onProgress) {
+      await onProgress({
+        stage: "ocr",
+        completedAgents: 0,
+        totalAgents,
+        activeStages: ["extraction"],
+        completedStages: [],
+        message: "Scanned document or image detected. Running Gemini Vision OCR...",
+        percent: 15,
+      });
+    }
 
-  if (!resumeMarkdown || resumeMarkdown.trim().length < 150 || isParserWarning || !hasResumeKeywords) {
-    let ocrSuccess = false;
-    if (isPdf && pdfBuffer) {
-      console.log("PDF text extraction failed or returned blank. Attempting scanned PDF JPEG extraction fallback...");
-      if (onProgress) {
-        await onProgress({
-          stage: 'ocr',
-          completedAgents: 0,
-          totalAgents,
-          message: 'Scanned document detected. Running Workers AI OCR fallback...',
-          percent: 15
-        });
+    try {
+      const visionMarkdown = await extractResumeMarkdownWithVertexAi({
+        config: vertexConfig,
+        fileBuffer,
+        mimeType,
+        signal,
+      });
+      const visionCheck = isLegibleResumeText(visionMarkdown);
+      if (visionCheck.valid) {
+        resumeMarkdown = visionMarkdown;
+        check = visionCheck;
       }
-      try {
-        const jpegs = extractJpegsFromPdf(pdfBuffer);
-        if (jpegs.length > 0) {
-          console.log(`Found ${jpegs.length} scanned JPEG(s) inside PDF. Running multi-page Workers AI OCR fallback...`);
-          let concatenatedOcr = "";
-          const pagesToOcr = Math.min(jpegs.length, 3);
-          
-          for (let p = 0; p < pagesToOcr; p++) {
-            console.log(`Running Workers AI OCR on page ${p + 1}/${pagesToOcr}...`);
-            const imgBlob = new Blob([jpegs[p]], { type: 'image/jpeg' });
-            const ocrResult = await env.AI.toMarkdown([
-              {
-                name: `scanned_page_${p + 1}.jpg`,
-                blob: imgBlob
-              }
-            ]);
-            const pageText = ocrResult?.[0]?.data || "";
-            if (pageText && pageText.trim().length > 50) {
-              concatenatedOcr += `\n\n--- PAGE ${p + 1} ---\n\n` + pageText;
-            }
-          }
-          
-          const hasOcrKeywords = resumeKeywords.some(keyword => 
-            concatenatedOcr.toLowerCase().includes(keyword)
-          );
-          
-          if (concatenatedOcr && concatenatedOcr.trim().length >= 150 && hasOcrKeywords) {
-            resumeMarkdown = concatenatedOcr;
-            hasResumeKeywords = true;
-            ocrSuccess = true;
-            console.log("Scanned PDF OCR fallback succeeded!");
+    } catch (visionErr) {
+      console.warn("Vertex AI Vision OCR fallback failed:", visionErr);
+    }
+  }
+
+  // 3. Secondary scanned-PDF JPEG stream fallback via Workers AI toMarkdown
+  if (!check.valid && isPdf && env.AI && typeof env.AI.toMarkdown === "function") {
+    try {
+      const jpegs = extractJpegsFromPdf(fileBuffer);
+      if (jpegs.length > 0) {
+        let concatenatedOcr = "";
+        const pagesToOcr = Math.min(jpegs.length, 3);
+        for (let p = 0; p < pagesToOcr; p++) {
+          const imgBlob = new Blob([jpegs[p]], { type: "image/jpeg" });
+          const ocrResult = await env.AI.toMarkdown([
+            {
+              name: `scanned_page_${p + 1}.jpg`,
+              blob: imgBlob,
+            },
+          ]);
+          const pageText = extractConversionMarkdown(ocrResult?.[0]);
+          if (pageText.trim().length > 50) {
+            concatenatedOcr += `\n\n--- PAGE ${p + 1} ---\n\n` + pageText;
           }
         }
-      } catch (ocrErr) {
-        console.warn("Scanned PDF OCR fallback failed with error:", ocrErr);
+        const ocrCheck = isLegibleResumeText(concatenatedOcr);
+        if (ocrCheck.valid) {
+          resumeMarkdown = concatenatedOcr;
+          check = ocrCheck;
+        }
       }
-    }
-
-    if (!ocrSuccess) {
-      console.warn(`Validation failed. Legible text length: ${resumeMarkdown ? resumeMarkdown.trim().length : 0} chars.`);
-      let errorMsg = "Failed to extract legible text from the uploaded file.";
-      if (isPdf || isParserWarning || !hasResumeKeywords) {
-        errorMsg = "The uploaded PDF appears to be a scanned image with no readable text layer. Please upload a standard PDF with selectable text, or upload a PNG/JPEG image of your résumé directly.";
-      }
-      throw new Error(errorMsg);
+    } catch (ocrErr) {
+      console.warn("Scanned PDF JPEG OCR fallback failed:", ocrErr);
     }
   }
 
-  // Page calibration
+  if (!check.valid) {
+    const errorMsg =
+      isPdf || check.isParserWarning || !check.hasResumeKeywords
+        ? "Could not extract legible résumé text from the uploaded file. Please upload a clear PDF or high-resolution PNG/JPEG image of your résumé."
+        : "Failed to extract legible text from the uploaded file.";
+    throw new ClientInputError(errorMsg, 422);
+  }
+
+  // Page budget calibration
   const activePages = getNonEmptyPageCount(resumeMarkdown);
-  targetPageCount = activePages;
+  let targetPageCount = activePages || metadataPageCount || 1;
   const charCount = resumeMarkdown.length;
   if (targetPageCount === 1) {
     if (charCount > 5800) targetPageCount = 2;
     if (charCount > 11000) targetPageCount = 3;
   }
+
+  return { resumeMarkdown, targetPageCount };
+}
+
+export async function executeOptimization(params: {
+  env: Env;
+  vertexConfig: VertexAiConfig;
+  fileEntry: File;
+  isPdf: boolean;
+  jobDescription: string;
+  onProgress?: (update: ProgressUpdate) => Promise<void>;
+  signal?: AbortSignal;
+}): Promise<OptimizationResult> {
+  const { env, vertexConfig, fileEntry, isPdf, jobDescription, onProgress, signal } = params;
+  const hasJobDesc = Boolean(jobDescription.trim());
+  const totalAgents = hasJobDesc ? 5 : 4;
+
+  let maxPercent = 0;
+  const emitProgress = async (update: ProgressUpdate): Promise<void> => {
+    maxPercent = Math.max(maxPercent, update.percent);
+    if (onProgress) {
+      await onProgress({
+        ...update,
+        percent: maxPercent,
+      });
+    }
+  };
+
+  const { resumeMarkdown, targetPageCount } = await extractAndCalibrateResume({
+    env,
+    vertexConfig,
+    fileEntry,
+    isPdf,
+    totalAgents,
+    onProgress: emitProgress,
+    signal,
+  });
+
   const pageLabel = targetPageCount === 1 ? "SINGLE PAGE" : `${targetPageCount} PAGES`;
+  const completedStages = new Set<string>(["extraction"]);
+  const activeStages = new Set<string>(
+    hasJobDesc ? ["ats", "grammar", "layout"] : ["grammar", "layout"]
+  );
+  let completedAgents = 0;
 
-  if (onProgress) {
-    await onProgress({
-      stage: 'calibration',
-      completedAgents: 0,
-      totalAgents,
-      message: `Calibrating document structure (${pageLabel} target)...`,
-      percent: 20
-    });
-  }
+  await emitProgress({
+    stage: "extraction_done",
+    completedAgents: 0,
+    totalAgents,
+    activeStages: Array.from(activeStages),
+    completedStages: Array.from(completedStages),
+    message: `Calibrated (${pageLabel} target). Launching ${activeStages.size} specialized Vertex AI critic agents in parallel...`,
+    percent: 20,
+  });
 
-  // 6. Request evaluation from specialized critic agents sequentially
+  // 1. Run independent specialized critic agents IN PARALLEL via Vertex AI Gemini
   let atsFeedback = "";
-  if (jobDescription) {
-    if (onProgress) {
-      await onProgress({
-        stage: 'ats',
-        completedAgents,
-        totalAgents,
-        agentName: 'ATS & Keyword Matcher',
-        message: 'Running ATS & Keyword Matcher agent...',
-        percent: 25
+  let grammarFeedback = "";
+  let layoutFeedback = "";
+  let activeModel = vertexConfig.model || "gemini-3.8-flash";
+
+  const totalCritics = activeStages.size;
+  const markCriticDone = async (id: string, agentName: string): Promise<void> => {
+    activeStages.delete(id);
+    completedStages.add(id);
+    completedAgents = Array.from(completedStages).filter((s) => s !== "extraction").length;
+    const criticProgress = 20 + Math.round((completedAgents / totalCritics) * 48);
+    await emitProgress({
+      stage: `${id}_done`,
+      completedAgents,
+      totalAgents,
+      activeStages: Array.from(activeStages),
+      completedStages: Array.from(completedStages),
+      agentName,
+      message: `${agentName} finished (${completedAgents}/${totalAgents} subagents complete).`,
+      percent: Math.min(68, criticProgress),
+    });
+  };
+
+  const criticTasks: Array<Promise<void>> = [];
+
+  if (hasJobDesc) {
+    criticTasks.push(
+      (async () => {
+        const res = await callVertexGeminiText({
+          config: vertexConfig,
+          systemInstruction: getAtsSystemPrompt(),
+          userPrompt: getAtsUserPrompt(resumeMarkdown, jobDescription),
+          maxOutputTokens: 2048,
+          thinkingLevel: "LOW",
+          signal,
+        });
+        atsFeedback = res.text;
+        activeModel = res.model;
+        await markCriticDone("ats", "ATS & Keyword Matcher");
+      })()
+    );
+  }
+
+  criticTasks.push(
+    (async () => {
+      const res = await callVertexGeminiText({
+        config: vertexConfig,
+        systemInstruction: getGrammarSystemPrompt(),
+        userPrompt: getGrammarUserPrompt(resumeMarkdown),
+        maxOutputTokens: 2048,
+        thinkingLevel: "LOW",
+        signal,
       });
-    }
-    atsFeedback = await callAgyBridge(env, getAtsSystemPrompt(), getAtsUserPrompt(resumeMarkdown, jobDescription));
-    completedAgents++;
-    if (onProgress) {
-      await onProgress({
-        stage: 'ats_done',
-        completedAgents,
-        totalAgents,
-        agentName: 'ATS & Keyword Matcher',
-        message: `ATS & Keyword Matcher finished (${completedAgents}/${totalAgents} subagents complete).`,
-        percent: 35
+      grammarFeedback = res.text;
+      activeModel = res.model;
+      await markCriticDone("grammar", "Grammar, Tone & Impact Coach");
+    })()
+  );
+
+  criticTasks.push(
+    (async () => {
+      const res = await callVertexGeminiText({
+        config: vertexConfig,
+        systemInstruction: getLayoutSystemPrompt(pageLabel),
+        userPrompt: getLayoutUserPrompt(resumeMarkdown),
+        maxOutputTokens: 2048,
+        thinkingLevel: "LOW",
+        signal,
       });
-    }
-  }
+      layoutFeedback = res.text;
+      activeModel = res.model;
+      await markCriticDone("layout", "Layout & Spacing Auditor");
+    })()
+  );
 
-  if (onProgress) {
-    await onProgress({
-      stage: 'grammar',
-      completedAgents,
-      totalAgents,
-      agentName: 'Grammar, Tone & Impact Coach',
-      message: 'Running Grammar, Tone & Impact Coach agent...',
-      percent: 40
-    });
-  }
-  const grammarFeedback = await callAgyBridge(env, getGrammarSystemPrompt(), getGrammarUserPrompt(resumeMarkdown));
-  completedAgents++;
-  if (onProgress) {
-    await onProgress({
-      stage: 'grammar_done',
-      completedAgents,
-      totalAgents,
-      agentName: 'Grammar, Tone & Impact Coach',
-      message: `Grammar, Tone & Impact Coach finished (${completedAgents}/${totalAgents} subagents complete).`,
-      percent: 55
-    });
-  }
+  await Promise.all(criticTasks);
 
-  if (onProgress) {
-    await onProgress({
-      stage: 'layout',
-      completedAgents,
-      totalAgents,
-      agentName: 'Layout & Spacing Auditor',
-      message: 'Running Layout & Spacing Auditor agent...',
-      percent: 60
-    });
-  }
-  const layoutFeedback = await callAgyBridge(env, getLayoutSystemPrompt(pageLabel), getLayoutUserPrompt(resumeMarkdown));
-  completedAgents++;
-  if (onProgress) {
-    await onProgress({
-      stage: 'layout_done',
-      completedAgents,
-      totalAgents,
-      agentName: 'Layout & Spacing Auditor',
-      message: `Layout & Spacing Auditor finished (${completedAgents}/${totalAgents} subagents complete).`,
-      percent: 70
-    });
-  }
-
-  // Combine critiques
+  // Combine specialized critiques
   let compositeCritiques = `### Grammar, Tone, and Impact Feedback\n${grammarFeedback}\n\n### Formatting and Layout Feedback\n${layoutFeedback}`;
   if (atsFeedback) {
     compositeCritiques = `### ATS Alignment and Keyword Feedback\n${atsFeedback}\n\n` + compositeCritiques;
   }
 
-  // 7. Self-Correction Loop (Editor-in-Chief & Validator Agents)
+  // 2. Self-Correction Loop (Editor-in-Chief + Compliance Auditor Validator)
   let validationFeedback = "";
   let attempts = 0;
   const maxAttempts = 3;
@@ -404,93 +513,114 @@ async function executeOptimization(
 
   while (attempts < maxAttempts) {
     attempts++;
-    console.log(`Self-correction loop: Attempt ${attempts}/${maxAttempts}`);
 
-    if (onProgress) {
-      await onProgress({
-        stage: 'editor',
-        completedAgents,
-        totalAgents,
-        agentName: 'Editor-in-Chief & Synthesis Agent',
-        message: attempts === 1
-          ? 'Editor-in-Chief: Synthesizing critiques and drafting rewritten résumé...'
-          : `Editor-in-Chief: Refining draft based on validation audit (Pass ${attempts})...`,
-        percent: Math.min(85, 75 + (attempts - 1) * 5)
-      });
+    if (attempts > 1) {
+      completedStages.delete("editor");
+      completedStages.delete("validator");
+      completedAgents = Array.from(completedStages).filter((s) => s !== "extraction").length;
     }
 
-    const editorOutput = await callAgyBridge(
-      env,
-      getEditorSystemPrompt(pageLabel),
-      getEditorUserPrompt(resumeMarkdown, jobDescription, compositeCritiques, validationFeedback)
-    );
+    await emitProgress({
+      stage: "editor",
+      completedAgents,
+      totalAgents,
+      activeStages: ["editor"],
+      completedStages: Array.from(completedStages),
+      agentName: "Editor-in-Chief & Synthesis Agent",
+      message:
+        attempts === 1
+          ? "Editor-in-Chief: Synthesizing critiques and drafting rewritten résumé..."
+          : `Editor-in-Chief: Refining draft based on validation audit (Pass ${attempts})...`,
+      percent: Math.min(92, 74 + (attempts - 1) * 6),
+    });
 
-    const parts = editorOutput.split("=== REWRITTEN RESUME ===");
+    const editorRes = await callVertexGeminiText({
+      config: vertexConfig,
+      systemInstruction: getEditorSystemPrompt(pageLabel),
+      userPrompt: getEditorUserPrompt(
+        resumeMarkdown,
+        jobDescription,
+        compositeCritiques,
+        validationFeedback
+      ),
+      maxOutputTokens: 8192,
+      thinkingLevel: "MEDIUM",
+      signal,
+    });
+    activeModel = editorRes.model;
+
+    const parts = editorRes.text.split(DELIMITER_REGEX);
     const critiquePart = parts[0]?.trim() || "";
-    const htmlPart = parts[1]?.trim() || "";
+    const htmlPart = parts[1] ? cleanHtmlBlock(parts[1]) : "";
 
     finalCritique = critiquePart;
     finalHtml = htmlPart;
 
-    if (attempts === 1) {
-      completedAgents++;
-      if (onProgress) {
-        await onProgress({
-          stage: 'editor_done',
-          completedAgents,
-          totalAgents,
-          agentName: 'Editor-in-Chief & Synthesis Agent',
-          message: `Editor-in-Chief finished initial draft (${completedAgents}/${totalAgents} subagents complete).`,
-          percent: 85
-        });
-      }
-    }
+    completedStages.add("editor");
+    completedAgents = Array.from(completedStages).filter((s) => s !== "extraction").length;
+
+    await emitProgress({
+      stage: "editor_done",
+      completedAgents,
+      totalAgents,
+      activeStages: [],
+      completedStages: Array.from(completedStages),
+      agentName: "Editor-in-Chief & Synthesis Agent",
+      message:
+        attempts === 1
+          ? `Editor-in-Chief finished initial draft (${completedAgents}/${totalAgents} subagents complete).`
+          : `Editor-in-Chief finished revision pass ${attempts} (${completedAgents}/${totalAgents} subagents complete).`,
+      percent: Math.min(94, 84 + (attempts - 1) * 4),
+    });
 
     if (!finalHtml) {
-      validationFeedback = "Validation Error: Could not find '=== REWRITTEN RESUME ===' delimiter or the HTML block is empty.";
+      validationFeedback =
+        "Validation Error: Could not find '=== REWRITTEN RESUME ===' delimiter or the HTML block is empty.";
       continue;
     }
 
-    // Run compliance validation
-    console.log(`Auditing HTML draft (Attempt ${attempts})...`);
-    if (onProgress) {
-      await onProgress({
-        stage: 'validator',
+    await emitProgress({
+      stage: "validator",
+      completedAgents,
+      totalAgents,
+      activeStages: ["validator"],
+      completedStages: Array.from(completedStages),
+      agentName: "Compliance Auditor & Validator",
+      message: `Compliance Auditor: Auditing HTML draft against ATS & layout rules (Pass ${attempts})...`,
+      percent: Math.min(98, 88 + (attempts - 1) * 4),
+    });
+
+    const auditRes = await callVertexGeminiText({
+      config: vertexConfig,
+      systemInstruction: getValidatorSystemPrompt(pageLabel),
+      userPrompt: getValidatorUserPrompt(finalHtml),
+      maxOutputTokens: 1024,
+      thinkingLevel: "LOW",
+      signal,
+    });
+    const auditResult = auditRes.text.trim();
+
+    if (/^PASS\b/i.test(auditResult) && auditResult.length <= 16) {
+      completedStages.add("validator");
+      completedAgents = Array.from(completedStages).filter((s) => s !== "extraction").length;
+      await emitProgress({
+        stage: "validator_done",
         completedAgents,
         totalAgents,
-        agentName: 'Compliance Auditor & Validator',
-        message: `Compliance Auditor: Auditing HTML draft against ATS & layout rules (Pass ${attempts})...`,
-        percent: 90
+        activeStages: [],
+        completedStages: Array.from(completedStages),
+        agentName: "Compliance Auditor & Validator",
+        message: `Compliance audit passed! (${completedAgents}/${totalAgents} subagents complete). Finalizing...`,
+        percent: 100,
       });
-    }
-
-    const auditResult = (await callAgyBridge(
-      env,
-      getValidatorSystemPrompt(pageLabel),
-      getValidatorUserPrompt(finalHtml)
-    )).trim();
-
-    if (auditResult.toUpperCase() === "PASS") {
-      console.log("HTML validation passed compliance audit.");
-      completedAgents++;
-      if (onProgress) {
-        await onProgress({
-          stage: 'validator_done',
-          completedAgents,
-          totalAgents,
-          agentName: 'Compliance Auditor & Validator',
-          message: `Compliance audit passed! (${completedAgents}/${totalAgents} subagents complete). Finalizing...`,
-          percent: 100
-        });
-      }
       break;
     } else {
-      console.warn(`Validation failed on attempt ${attempts}. Issues:\n${auditResult}`);
+      console.warn(`Validation failed on attempt ${attempts}: ${auditResult.slice(0, 200)}`);
       validationFeedback = auditResult;
     }
   }
 
-  const critique = finalCritique + "\n\n=== REWRITTEN RESUME ===\n" + finalHtml;
+  const critique = `${finalCritique}\n\n=== REWRITTEN RESUME ===\n${finalHtml}`;
   if (!critique.trim()) {
     throw new Error("Empty critique returned from evaluation loop.");
   }
@@ -498,157 +628,82 @@ async function executeOptimization(
   return {
     critique,
     extractedTextLength: resumeMarkdown.length,
-    targetPageCount
+    targetPageCount,
+    model: activeModel,
   };
 }
 
-export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    // Define CORS headers
-    const corsHeaders = {
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Accept",
-      "Access-Control-Max-Age": "86400",
-    };
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: {
+      ...CORS_HEADERS,
+      "Content-Type": "application/json; charset=utf-8",
+    },
+  });
+}
 
+export default {
+  async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    const cleanPath = url.pathname.replace(/\/+$/, "") || "/";
 
     // 1. Handle CORS Preflight
     if (request.method === "OPTIONS") {
-      return new Response(null, {
-        status: 204,
-        headers: corsHeaders,
-      });
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
 
-    // 2. Handle GET endpoints (status polling and health checks)
-    if (request.method === "GET") {
-      let jobId = "";
-      if (url.pathname.startsWith("/api/status/")) {
-        jobId = url.pathname.slice("/api/status/".length);
-      } else if (url.pathname.startsWith("/status/")) {
-        jobId = url.pathname.slice("/status/".length);
-      } else if (url.pathname.startsWith("/api/job/")) {
-        jobId = url.pathname.slice("/api/job/".length);
-      } else if (url.pathname.startsWith("/job/")) {
-        jobId = url.pathname.slice("/job/".length);
-      } else if (url.searchParams.has("job_id")) {
-        jobId = url.searchParams.get("job_id") || "";
-      } else if (url.searchParams.has("jobId")) {
-        jobId = url.searchParams.get("jobId") || "";
-      } else if (url.searchParams.has("id")) {
-        jobId = url.searchParams.get("id") || "";
-      }
-
-      jobId = decodeURIComponent(jobId).trim().replace(/\/+$/, "");
-
-      if (jobId) {
-        try {
-          const statusRes = await fetch(`https://agy.superjeffc.com/job/${encodeURIComponent(jobId)}`, {
-            method: "GET",
-            headers: {
-              "Authorization": `Bearer ${env.API_SECRET || ""}`,
-              "CF-Access-Client-Id": env.CF_CLIENT_ID || "",
-              "CF-Access-Client-Secret": env.CF_CLIENT_SECRET || ""
-            }
-          });
-
-          const statusData = await statusRes.text();
-          return new Response(statusData, {
-            status: statusRes.status,
-            headers: {
-              ...corsHeaders,
-              "Content-Type": "application/json"
-            }
-          });
-        } catch (statusErr: any) {
-          console.error("Failed to query bridge job status:", statusErr);
-          return new Response(
-            JSON.stringify({ error: `Failed to query job status: ${statusErr.message || statusErr}` }),
-            {
-              status: 502,
-              headers: { ...corsHeaders, "Content-Type": "application/json" }
-            }
-          );
-        }
-      }
-
-      // Health check endpoint
-      const cleanGetPath = url.pathname.replace(/\/+$/, "") || "/";
-      if (cleanGetPath === "/health" || cleanGetPath === "/api/health") {
-        try {
-          const healthRes = await fetch("https://agy.superjeffc.com/health", {
-            method: "GET",
-            headers: {
-              "Authorization": `Bearer ${env.API_SECRET || ""}`,
-              "CF-Access-Client-Id": env.CF_CLIENT_ID || "",
-              "CF-Access-Client-Secret": env.CF_CLIENT_SECRET || ""
-            }
-          });
-          const healthData = await healthRes.text();
-          return new Response(healthData, {
-            status: healthRes.status,
-            headers: { ...corsHeaders, "Content-Type": "application/json" }
-          });
-        } catch (hErr: any) {
-          return new Response(
-            JSON.stringify({ status: "error", error: `Bridge unreachable: ${hErr.message || hErr}` }),
-            { status: 502, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-          );
-        }
-      }
-    }
-
-    // Support POST at "/", "/api", "/job/submit", "/api/job/submit"
-    const validPaths = ["/", "/api", "/job/submit", "/api/job/submit"];
-    const cleanPath = url.pathname.replace(/\/+$/, "") || "/";
-    if (!validPaths.includes(url.pathname) && !validPaths.includes(cleanPath)) {
-      return new Response(
-        JSON.stringify({
-          error: "Not Found",
-          method: request.method,
-          path: url.pathname,
-          supportedRoutes: [
-            "POST / (or /api)",
-            "GET /api/status/:jobId (or /status/:jobId, /api/job/:jobId)",
-            "GET /health (or /api/health)"
-          ]
-        }),
+    // 2. Health check endpoint
+    if (request.method === "GET" && (cleanPath === "/health" || cleanPath === "/api/health")) {
+      const diagnostics = getVertexAiDiagnostics(getVertexAiConfig(env));
+      return jsonResponse(
         {
-          status: 404,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        }
+          status: diagnostics.configured ? "ok" : "misconfigured",
+          service: "superjeffc-resume",
+          provider: "vertex-ai",
+          ...diagnostics,
+        },
+        diagnostics.configured ? 200 : 503
       );
     }
 
-    if (request.method !== "POST") {
-      return new Response(
-        JSON.stringify({ error: `Method Not Allowed. Expected POST, received ${request.method}.` }),
-        {
-          status: 405,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        }
-      );
-    }
-
-    try {
-      // 3. Extract the file and optional parameters from FormData
-      const formData = await request.formData();
-      const jobDescription = (formData.get("jobDescription") as string || "").trim();
-      
-      if (jobDescription.length > 10000) {
-        return new Response(
-          JSON.stringify({ error: "Job description exceeds the maximum limit of 10,000 characters." }),
+    // 3. Resume optimization endpoint: POST /api, /api/, /api/optimize, or /
+    const optimizePaths = new Set(["/", "/api", "/api/optimize"]);
+    if (request.method === "POST" && optimizePaths.has(cleanPath)) {
+      const vertexConfig = getVertexAiConfig(env);
+      if (!isVertexAiConfigured(vertexConfig)) {
+        return jsonResponse(
           {
-            status: 400,
-            headers: { ...corsHeaders, "Content-Type": "application/json" },
-          }
+            error:
+              "Vertex AI is not configured on this Worker. Set VERTEX_AI_CREDENTIALS_JSON or VERTEX_AI_API_KEY.",
+          },
+          503
         );
       }
-      
+
+      let formData: FormData;
+      try {
+        formData = await request.formData();
+      } catch {
+        return jsonResponse(
+          { error: "Invalid multipart/form-data request body." },
+          400
+        );
+      }
+
+      const jobDescriptionField = formData.get("jobDescription");
+      const jobDescription =
+        typeof jobDescriptionField === "string" ? jobDescriptionField.trim() : "";
+
+      if (jobDescription.length > MAX_JOB_DESC_LENGTH) {
+        return jsonResponse(
+          { error: `Job description exceeds the maximum limit of ${MAX_JOB_DESC_LENGTH.toLocaleString()} characters.` },
+          400
+        );
+      }
+
       let fileEntry: File | null = null;
-      for (const [key, value] of formData.entries()) {
+      for (const [, value] of formData.entries()) {
         if (value instanceof File) {
           fileEntry = value;
           break;
@@ -656,240 +711,159 @@ export default {
       }
 
       if (!fileEntry) {
-        return new Response(
-          JSON.stringify({ error: "No PDF file found in the multipart/form-data payload." }),
-          {
-            status: 400,
-            headers: { ...corsHeaders, "Content-Type": "application/json" },
-          }
+        return jsonResponse(
+          { error: "No résumé file found in the multipart/form-data payload." },
+          400
+        );
+      }
+
+      if (fileEntry.size > MAX_FILE_SIZE_BYTES) {
+        return jsonResponse(
+          { error: "File size exceeds the 5MB limit. Please upload a smaller file." },
+          413
         );
       }
 
       const fileType = fileEntry.type || "";
       const fileName = (fileEntry.name || "").toLowerCase();
       const isPdf = fileType === "application/pdf" || fileName.endsWith(".pdf");
-      const isImage = fileType.startsWith("image/") || fileName.endsWith(".png") || fileName.endsWith(".jpg") || fileName.endsWith(".jpeg");
+      const isImage =
+        fileType.startsWith("image/") ||
+        fileName.endsWith(".png") ||
+        fileName.endsWith(".jpg") ||
+        fileName.endsWith(".jpeg") ||
+        fileName.endsWith(".webp");
 
       if (!isPdf && !isImage) {
-        return new Response(
-          JSON.stringify({ error: "Unsupported file format. Please upload a PDF or a PNG/JPEG image." }),
-          {
-            status: 400,
-            headers: { ...corsHeaders, "Content-Type": "application/json" },
-          }
+        return jsonResponse(
+          { error: "Unsupported file format. Please upload a PDF or a PNG/JPEG image." },
+          400
         );
       }
 
-      // If synchronous execution is explicitly requested (?sync=true)
-      if (url.searchParams.get("sync") === "true") {
-        const result = await executeOptimization(env, fileEntry, isPdf, jobDescription);
-        return new Response(
-          JSON.stringify(result),
-          {
-            status: 200,
-            headers: {
-              ...corsHeaders,
-              "Content-Type": "application/json"
-            }
-          }
-        );
-      }
+      const acceptHeader = request.headers.get("accept") || "";
+      const wantsSync = url.searchParams.get("sync") === "true";
+      const wantsStream =
+        !wantsSync &&
+        (acceptHeader.includes("application/x-ndjson") ||
+          url.searchParams.get("stream") === "true");
 
-      // Default: Asynchronous background processing to prevent Cloudflare 524 timeouts
-      // 4. Perform in-memory text extraction natively in Worker isolate (fast, ~1-2s)
-      let fileBlob: Blob;
-      let targetPageCount = 1;
-      let pdfBuffer: ArrayBuffer | null = null;
+      if (wantsStream) {
+        const encoder = new TextEncoder();
+        const abortController = new AbortController();
 
-      if (isPdf) {
-        pdfBuffer = await fileEntry.arrayBuffer();
-        fileBlob = new Blob([pdfBuffer], { type: 'application/pdf' });
-
-        try {
-          const decoder = new TextDecoder('ascii');
-          const view = new Uint8Array(pdfBuffer);
-          const text = decoder.decode(view);
-          
-          const pagesMatches = [...text.matchAll(/\/Type\s*\/Pages[\s\S]*?\/Count\s+(\d+)/g)];
-          if (pagesMatches.length > 0) {
-            let pagesVal = 1;
-            for (const match of pagesMatches) {
-              const count = parseInt(match[1], 10);
-              if (count > 0 && count < 20) {
-                pagesVal = count;
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            let closed = false;
+            const sendEvent = (payload: Record<string, unknown>): void => {
+              if (closed || abortController.signal.aborted) return;
+              try {
+                controller.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`));
+              } catch {
+                closed = true;
               }
-            }
-            targetPageCount = pagesVal;
-          } else {
-            const pageMatches = text.match(/\/Type\s*\/Page\b/g);
-            if (pageMatches && pageMatches.length > 0 && pageMatches.length < 20) {
-              targetPageCount = pageMatches.length;
-            }
-          }
-        } catch (pdfErr) {
-          console.warn("Failed to parse PDF binary page count:", pdfErr);
-        }
-      } else {
-        const imgBuffer = await fileEntry.arrayBuffer();
-        fileBlob = new Blob([imgBuffer], { type: fileType || 'image/jpeg' });
-        targetPageCount = 1;
-      }
+            };
 
-      let resumeMarkdown = "";
-      try {
-        const conversionResult = await env.AI.toMarkdown([
-          {
-            name: fileEntry.name || (isPdf ? 'resume.pdf' : 'resume.jpg'),
-            blob: fileBlob
-          }
-        ]);
-        resumeMarkdown = conversionResult?.[0]?.data || "";
-      } catch (convErr: any) {
-        console.error("Native document conversion error:", convErr);
-        return new Response(
-          JSON.stringify({ error: `Failed to extract text from file natively: ${convErr.message || convErr}` }),
-          {
-            status: 422,
-            headers: { ...corsHeaders, "Content-Type": "application/json" },
-          }
-        );
-      }
+            const keepaliveTimer = setInterval(() => {
+              sendEvent({ type: "ping", ts: Date.now() });
+            }, STREAM_KEEPALIVE_INTERVAL_MS);
 
-      const isParserWarning = 
-        resumeMarkdown.toLowerCase().includes("empty of text content") || 
-        resumeMarkdown.toLowerCase().includes("no text found") ||
-        resumeMarkdown.toLowerCase().includes("keyword gap");
+            try {
+              const result = await executeOptimization({
+                env,
+                vertexConfig,
+                fileEntry,
+                isPdf,
+                jobDescription,
+                signal: abortController.signal,
+                onProgress: async (update) => {
+                  sendEvent({ type: "progress", ...update });
+                },
+              });
 
-      const resumeKeywords = [
-        "experience", "work", "employment", "history", "professional", 
-        "education", "university", "college", "school", "academic",
-        "skills", "technologies", "tools", "languages", 
-        "contact", "email", "phone", "address", "linkedin", "github"
-      ];
-      let hasResumeKeywords = resumeKeywords.some(keyword => 
-        resumeMarkdown.toLowerCase().includes(keyword)
-      );
-
-      if (!resumeMarkdown || resumeMarkdown.trim().length < 150 || isParserWarning || !hasResumeKeywords) {
-        let ocrSuccess = false;
-        if (isPdf && pdfBuffer) {
-          try {
-            const jpegs = extractJpegsFromPdf(pdfBuffer);
-            if (jpegs.length > 0) {
-              let concatenatedOcr = "";
-              const pagesToOcr = Math.min(jpegs.length, 3);
-              
-              for (let p = 0; p < pagesToOcr; p++) {
-                const imgBlob = new Blob([jpegs[p]], { type: 'image/jpeg' });
-                const ocrResult = await env.AI.toMarkdown([
-                  {
-                    name: `scanned_page_${p + 1}.jpg`,
-                    blob: imgBlob
-                  }
-                ]);
-                const pageText = ocrResult?.[0]?.data || "";
-                if (pageText && pageText.trim().length > 50) {
-                  concatenatedOcr += `\n\n--- PAGE ${p + 1} ---\n\n` + pageText;
+              sendEvent({ type: "complete", ...result });
+            } catch (err: unknown) {
+              const message = err instanceof Error ? err.message : String(err);
+              console.error("Streaming optimization error:", message);
+              sendEvent({ type: "error", error: message });
+            } finally {
+              clearInterval(keepaliveTimer);
+              if (!closed) {
+                closed = true;
+                try {
+                  controller.close();
+                } catch {
+                  // Stream already closed by client disconnect
                 }
               }
-              
-              const hasOcrKeywords = resumeKeywords.some(keyword => 
-                concatenatedOcr.toLowerCase().includes(keyword)
-              );
-              
-              if (concatenatedOcr && concatenatedOcr.trim().length >= 150 && hasOcrKeywords) {
-                resumeMarkdown = concatenatedOcr;
-                hasResumeKeywords = true;
-                ocrSuccess = true;
-              }
             }
-          } catch (ocrErr) {
-            console.warn("Scanned PDF OCR fallback failed with error:", ocrErr);
-          }
-        }
+          },
+          cancel() {
+            abortController.abort();
+          },
+        });
 
-        if (!ocrSuccess) {
-          let errorMsg = "Failed to extract legible text from the uploaded file.";
-          if (isPdf || isParserWarning || !hasResumeKeywords) {
-            errorMsg = "The uploaded PDF appears to be a scanned image with no readable text layer. Please upload a standard PDF with selectable text, or upload a PNG/JPEG image of your résumé directly.";
-          }
-          return new Response(
-            JSON.stringify({ error: errorMsg }),
-            {
-              status: 422,
-              headers: { ...corsHeaders, "Content-Type": "application/json" },
-            }
-          );
-        }
-      }
-
-      // Page calibration
-      const activePages = getNonEmptyPageCount(resumeMarkdown);
-      targetPageCount = activePages;
-      const charCount = resumeMarkdown.length;
-      if (targetPageCount === 1) {
-        if (charCount > 5800) targetPageCount = 2;
-        if (charCount > 11000) targetPageCount = 3;
-      }
-
-      // 5. Submit job to persistent bridge service asynchronously
-      const jobId = crypto.randomUUID();
-      const submitRes = await fetch("https://agy.superjeffc.com/job/submit", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${env.API_SECRET || ""}`,
-          "CF-Access-Client-Id": env.CF_CLIENT_ID || "",
-          "CF-Access-Client-Secret": env.CF_CLIENT_SECRET || ""
-        },
-        body: JSON.stringify({
-          jobId,
-          resumeMarkdown,
-          jobDescription,
-          targetPageCount
-        })
-      });
-
-      if (!submitRes.ok) {
-        const errText = await submitRes.text();
-        console.error("Bridge rejected async job:", submitRes.status, errText);
-        return new Response(
-          JSON.stringify({ error: `Bridge service error: ${errText}` }),
-          {
-            status: submitRes.status,
-            headers: { ...corsHeaders, "Content-Type": "application/json" }
-          }
-        );
-      }
-
-      // 6. Return HTTP 202 Accepted immediately to client with job_id
-      return new Response(
-        JSON.stringify({
-          status: "processing",
-          job_id: jobId,
-          targetPageCount,
-          extractedTextLength: resumeMarkdown.length,
-          totalAgents: jobDescription ? 5 : 4,
-          message: "Optimization job queued successfully"
-        }),
-        {
-          status: 202,
+        return new Response(stream, {
+          status: 200,
           headers: {
-            ...corsHeaders,
-            "Content-Type": "application/json"
-          }
-        }
-      );
+            ...CORS_HEADERS,
+            "Content-Type": "application/x-ndjson; charset=utf-8",
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+          },
+        });
+      }
 
-    } catch (error: any) {
-      console.error("Unhandled error:", error);
-      return new Response(
-        JSON.stringify({ error: error.message || error }),
-        {
-          status: 500,
-          headers: { ...corsHeaders, "Content-Type": "application/json" }
+      // Direct JSON response mode (for curl / API clients / ?sync=true)
+      try {
+        const result = await executeOptimization({
+          env,
+          vertexConfig,
+          fileEntry,
+          isPdf,
+          jobDescription,
+        });
+        return jsonResponse(result, 200);
+      } catch (err: unknown) {
+        if (err instanceof ClientInputError) {
+          return jsonResponse({ error: err.message }, err.statusCode);
         }
+        const message = err instanceof Error ? err.message : String(err);
+        console.error("Optimization error:", message);
+        return jsonResponse({ error: message }, 500);
+      }
+    }
+
+    // 4. Serve static frontend assets for non-API GET/HEAD requests
+    const isApiRoute =
+      cleanPath === "/api" ||
+      cleanPath.startsWith("/api/") ||
+      cleanPath === "/health" ||
+      cleanPath.startsWith("/status/") ||
+      cleanPath.startsWith("/job/");
+
+    if (!isApiRoute && (request.method === "GET" || request.method === "HEAD") && env.ASSETS) {
+      return env.ASSETS.fetch(request);
+    }
+
+    if (optimizePaths.has(cleanPath) && request.method !== "POST") {
+      return jsonResponse(
+        { error: `Method Not Allowed. Expected POST, received ${request.method}.` },
+        405
       );
     }
-  }
+
+    return jsonResponse(
+      {
+        error: "Not Found",
+        method: request.method,
+        path: url.pathname,
+        supportedRoutes: [
+          "POST /api/ (multipart/form-data; Accept: application/x-ndjson for live progress stream, or JSON)",
+          "GET /api/health (or /health)",
+        ],
+      },
+      404
+    );
+  },
 };

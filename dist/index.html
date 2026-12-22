@@ -2,8 +2,15 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Résumé Optimizer</title>
+  <meta name="description" content="Privacy-first multi-agent AI résumé optimizer hosted at resume.superjeffc.com, powered by Cloudflare Workers and Vertex AI Gemini." />
+  <meta name="theme-color" content="#030712" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Résumé Optimizer" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <link rel="canonical" href="https://resume.superjeffc.com/" />
   
   <!-- Favicons -->
   <link rel="icon" type="image/png" href="/favicon-96x96.png" sizes="96x96" />
@@ -163,6 +170,12 @@
       <p class="mt-2 text-xs text-gray-500 max-w-xl">
         Your data is private. Résumés are processed instantly and never saved, stored, or collected.
       </p>
+      <button id="pwa-install-btn" type="button" class="mt-4 hidden items-center gap-1.5 text-xs font-semibold text-indigo-300 bg-indigo-950/50 hover:bg-indigo-900/60 border border-indigo-800/60 px-3.5 py-1.5 rounded-full transition cursor-pointer">
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" class="w-3.5 h-3.5">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3" />
+        </svg>
+        <span>Install App</span>
+      </button>
 
     </header>
 
@@ -333,6 +346,6 @@
 
   </div>
 
-  <script src="/app.js?v=2.0.3"></script>
+  <script src="/app.js?v=3.0.0"></script>
 </body>
 </html>

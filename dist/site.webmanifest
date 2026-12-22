@@ -1,7 +1,20 @@
 {
+  "id": "/",
   "name": "Résumé Optimizer",
   "short_name": "ResumeOptimizer",
+  "description": "Privacy-first multi-agent AI résumé critique and print-ready HTML optimizer.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#030712",
+  "background_color": "#030712",
   "icons": [
+    {
+      "src": "/web-app-manifest-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
     {
       "src": "/web-app-manifest-192x192.png",
       "sizes": "192x192",
@@ -12,11 +25,13 @@
       "src": "/web-app-manifest-512x512.png",
       "sizes": "512x512",
       "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/web-app-manifest-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
       "purpose": "maskable"
     }
-  ],
-  "theme_color": "#0099ff",
-  "background_color": "#030712",
-  "display": "standalone",
-  "start_url": "/"
+  ]
 }

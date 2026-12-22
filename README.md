@@ -1,30 +1,31 @@
 # Résumé Optimizer
 
-> An edge-native, multi-agent AI system built on **Cloudflare Workers** and **Cloudflare Pages** that processes PDF/image résumés entirely in-memory, provides deep software engineering critiques, and autonomously rewrites résumés into print-ready, dynamic HTML formats.
+> An edge-native, multi-agent AI system hosted at **[resume.superjeffc.com](https://resume.superjeffc.com)** on **Cloudflare Workers** (with Static Assets) and powered by **Google Cloud Vertex AI Gemini (`gemini-3.8-flash`)**. Processes PDF/image résumés strictly in-memory, delivers parallel hiring-manager critiques, and synthesizes print-ready, editable HTML résumés.
 
 ---
 
 ## Executive Overview
 
-**Résumé Optimizer** is a privacy-first, systems-focused career tool designed to help software engineers, systems developers, and tech professionals optimize their résumés for Applicant Tracking Systems (ATS) and hiring managers. 
+**Résumé Optimizer** is a privacy-first, systems-focused career tool designed to help software engineers, systems developers, and tech professionals optimize their résumés for Applicant Tracking Systems (ATS) and hiring managers.
 
-Unlike traditional platforms that upload user files to persistent third-party database buckets, **Résumé Optimizer** operates **ephemerally in-memory at the edge** via Cloudflare Workers. It uses a **Multi-Agent AI Pipeline** to evaluate résumés across multiple axes simultaneously—ATS keyword density, action-verb impact metrics, brand consistency, and vertical whitespace budget—before generating a fully editable, polished HTML rewrite.
+Unlike traditional platforms that upload user files to persistent third-party storage buckets, **Résumé Optimizer** operates **ephemerally in-memory at the edge** via Cloudflare Workers. It executes a **Multi-Agent Vertex AI Pipeline**—running specialized critics in parallel over ATS keyword alignment, impact metrics, and vertical whitespace budget before synthesizing and compliance-auditing an editable, print-ready HTML rewrite.
 
 ---
 
 ## Key Technical & Architectural Features
 
-- **Ephemeral & Zero Persistent Storage:** Processes uploaded PDF and image binaries strictly in-memory (`ArrayBuffer` / `Uint8Array`). Raw résumé files are never written to disk or database storage.
-- **Autonomous Multi-Agent Pipeline:**
-  - **Parallel Specialized Critics:** Evaluates résumé input across 3 specialized dimensions concurrently:
-    1. **ATS & Keyword Matcher Agent:** Compares candidate experience against target job descriptions, identifying key skill gaps and keyword alignment.
-    2. **Grammar, Tone, & Impact Coach Agent:** Audits bullet points for active verbs, quantified engineering metrics (revenue, throughput, latency improvements), and career growth trajectory.
-    3. **Layout & Spacing Auditor Agent:** Computes layout density and recommends vertical whitespace adjustments based on a strict page budget.
-  - **Editor-in-Chief & Synthesis Agent:** Consolidates critique reports into an *Executive Resume Critique* and generates a self-contained, responsive HTML rewrite.
-  - **Compliance Auditor & Linter Agent (Self-Correction Loop):** Validates generated HTML against strict compliance criteria (bullet point tags `<ul>`/`<li>`, pure black text styling `#000000` with blue links `#004b93`, relative font scaling in `em`, zero hallucination rules). If validation fails, the loop automatically retries up to 3 times with feedback.
-- **Scanned PDF OCR Fallback:** Incorporates a pure JavaScript stream parser to extract raw `/DCTDecode` JPEG bytes from scanned PDFs, passing them through Cloudflare Workers AI for OCR fallback when native text extraction yields empty layers.
-- **Interactive In-Browser Resume Editor:** Generates HTML output with `contenteditable="true"` enabled, allowing users to fine-tune text live in their browser before exporting to PDF.
-- **Bot Protection:** Integrated with Cloudflare Turnstile on the frontend to block automated bots.
+- **Ephemeral & Zero Persistent Storage:** Processes uploaded PDF and image binaries strictly in-memory (`ArrayBuffer` / `Uint8Array`) and streams real-time progress directly over NDJSON. Raw résumé files and outputs are never written to disk, KV, or database storage.
+- **Unified Cloudflare Worker (`resume.superjeffc.com`):** Serves both the installable PWA frontend (`./dist` Static Assets) and the `/api/*` backend from a single Cloudflare Worker bound to the `resume.superjeffc.com` custom domain.
+- **Autonomous Multi-Agent Vertex AI Pipeline (`gemini-3.8-flash`):**
+  - **Parallel Specialized Critics:** Evaluates résumé input concurrently across up to 3 specialized dimensions:
+    1. **ATS & Keyword Matcher Agent:** Compares candidate experience against an optional target job description, identifying skill gaps and keyword alignment.
+    2. **Grammar, Tone, & Impact Coach Agent:** Audits bullet points for active verbs, quantified engineering metrics, professional branding, and career progression.
+    3. **Layout & Spacing Auditor Agent:** Evaluates layout density and recommends spacing adjustments for the calibrated page budget.
+  - **Editor-in-Chief & Synthesis Agent:** Consolidates critic reports into an *Executive Resume Critique & Synthesis Report* and generates a self-contained, editable HTML rewrite.
+  - **Compliance Auditor & Linter Agent (Self-Correction Loop):** Audits generated HTML against strict formatting and density rules (`<ul>`/`<li>` bullets, `#000000` body text with `#004b93` links, relative `em` scaling, zero fabrication). Automatically retries up to 3 passes with structured feedback if validation fails.
+- **Resilient Scanned PDF & Image OCR Fallback:** Uses Cloudflare Workers AI `toMarkdown` for fast native extraction, automatically falling back to **Vertex AI Gemini Vision** multimodal transcription (and `/DCTDecode` JPEG stream extraction) for scanned PDFs and image uploads.
+- **Interactive In-Browser Editor & Print-Ready PDF Export:** Outputs `contenteditable="true"` HTML with live link synchronization and dynamic binary-search print scaling.
+- **Bot Protection:** Integrated with Cloudflare Turnstile (`resume.superjeffc.com`) to block automated abuse.
 
 ---
 
@@ -32,18 +33,18 @@ Unlike traditional platforms that upload user files to persistent third-party da
 
 ```mermaid
 flowchart TD
-    subgraph Client ["Client Layer (Cloudflare Pages)"]
-        UI["Tailwind CSS v4 Frontend"]
-        PDF_EXPORT["html2pdf.js Export Engine"]
+    subgraph Client ["Client Layer (PWA Static Assets @ resume.superjeffc.com)"]
+        UI["Tailwind CSS v4 Frontend + Service Worker"]
+        PDF_EXPORT["Dynamic Print-to-PDF Engine"]
     end
 
-    subgraph Edge ["Edge Processing (Cloudflare Workers)"]
-        ROUTER["Worker Router & CORS Handler"]
-        INGESTION["In-Memory PDF & Image Parser"]
-        OCR_FALLBACK["DCTDecode Stream JPEG OCR Fallback"]
+    subgraph Edge ["Cloudflare Worker (superjeffc-resume)"]
+        ROUTER["Worker Router & NDJSON Streamer"]
+        INGESTION["In-Memory PDF & Image Parser (Workers AI toMarkdown)"]
+        OCR_FALLBACK["Vertex AI Gemini Vision OCR Fallback"]
     end
 
-    subgraph MultiAgent ["Multi-Agent AI Orchestration Engine"]
+    subgraph MultiAgent ["Multi-Agent Vertex AI Pipeline (gemini-3.8-flash)"]
         ATS_AGENT["ATS Keyword Matcher"]
         GRAMMAR_AGENT["Grammar & Impact Coach"]
         LAYOUT_AGENT["Layout & Spacing Auditor"]
@@ -51,12 +52,15 @@ flowchart TD
         VALIDATOR["Compliance Auditor (Self-Correction Loop)"]
     end
 
-    UI -->|"POST /api (Multipart Form)"| ROUTER
+    UI -->|"POST /api/ (Multipart Form, NDJSON)"| ROUTER
     ROUTER --> INGESTION
-    INGESTION -->|"Empty Text Layer?"| OCR_FALLBACK
+    INGESTION -->|"Scanned / Empty Text?"| OCR_FALLBACK
     INGESTION -->|"Raw Text + Job Description"| ATS_AGENT
     INGESTION -->|"Raw Text"| GRAMMAR_AGENT
     INGESTION -->|"Raw Text"| LAYOUT_AGENT
+    OCR_FALLBACK --> ATS_AGENT
+    OCR_FALLBACK --> GRAMMAR_AGENT
+    OCR_FALLBACK --> LAYOUT_AGENT
 
     ATS_AGENT -->|"ATS Findings"| EDITOR_AGENT
     GRAMMAR_AGENT -->|"Impact Findings"| EDITOR_AGENT
@@ -66,8 +70,8 @@ flowchart TD
     VALIDATOR -->|"PASS"| ROUTER
     VALIDATOR -->|"FAIL (Feedback Retry Loop)"| EDITOR_AGENT
 
-    ROUTER -->|"JSON Response (Critique + Editable HTML)"| UI
-    UI -->|"Live Edit & Save"| PDF_EXPORT
+    ROUTER -->|"NDJSON Stream / JSON Response"| UI
+    UI -->|"Live Edit & Print"| PDF_EXPORT
 ```
 
 ---
@@ -76,32 +80,35 @@ flowchart TD
 
 | Layer | Technologies & Tools |
 | :--- | :--- |
-| **Runtime & Compute** | Cloudflare Workers (V8 Isolates), TypeScript |
-| **AI & LLM Services** | Cloudflare Workers AI, AGY Remote Execution Bridge |
-| **Frontend UI** | Cloudflare Pages, HTML5, Tailwind CSS v4, `marked.js` |
-| **PDF Rendering & Processing** | `unpdf` (PDF.js for Edge), `html2pdf.js` |
-| **Security & Utilities** | Cloudflare Turnstile, Cloudflare Access Service Tokens |
-| **Deployment / CI/CD** | GitHub Actions (`wrangler-action@v3`), Wrangler CLI |
+| **Runtime & Hosting** | Cloudflare Workers (V8 Isolates + Static Assets), TypeScript |
+| **AI & LLM Services** | Google Cloud Vertex AI (`gemini-3.8-flash` via OAuth2/ADC/SA or API key), Cloudflare Workers AI (`toMarkdown`) |
+| **Frontend UI & PWA** | HTML5, Tailwind CSS v4, `marked.js`, Web App Manifest & Service Worker (`/sw.js`) |
+| **Security & Utilities** | Cloudflare Turnstile, Web Crypto RS256 OAuth2 JWT signing |
+| **Testing & CI/CD** | Vitest, TypeScript strict checking, GitHub Actions (`wrangler-action@v3`) |
 
 ---
 
 ## API Reference
 
-### 1. Evaluate Résumé
+### 1. Health Check
 
-**`POST /api/`** or **`POST /`**
+**`GET /api/health`** (or **`GET /health`**)
+
+Returns Vertex AI configuration diagnostics (model, location, auth mode; never exposes credentials).
+
+### 2. Evaluate Résumé
+
+**`POST /api/`** (or **`POST /api/optimize`**)
 
 Processes a PDF or image résumé and returns an executive critique alongside an optimized, editable HTML rewrite.
 
-#### Request Headers
-```http
-Content-Type: multipart/form-data
-```
+- Send `Accept: application/x-ndjson` (or `?stream=true`) for real-time NDJSON progress events (`progress`, `ping`, `complete`, `error`).
+- Omit `Accept: application/x-ndjson` (or pass `?sync=true`) for a direct JSON response.
 
 #### Form-Data Parameters
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
-| `resume` (or `file`) | `File` (PDF/PNG/JPEG) | **Yes** | The binary résumé file to evaluate. |
+| `resume` (or `file`) | `File` (PDF/PNG/JPEG, max 5MB) | **Yes** | The binary résumé file to evaluate. |
 | `jobDescription` | `string` | No | Optional job description text (max 10,000 chars) for ATS keyword matching. |
 
 #### Example Request (cURL)
@@ -109,7 +116,7 @@ Content-Type: multipart/form-data
 curl -X POST \
   -F "resume=@/path/to/resume.pdf" \
   -F "jobDescription=Looking for a Senior Systems Engineer proficient in Rust, C++, and Distributed Systems." \
-  https://critique.superjeffc.com/api/
+  https://resume.superjeffc.com/api/
 ```
 
 #### Example JSON Response
@@ -117,7 +124,8 @@ curl -X POST \
 {
   "critique": "# Executive Resume Critique & Synthesis Report\n\n### ATS Alignment & Keyword Match\n...\n\n=== REWRITTEN RESUME ===\n<div contenteditable=\"true\" style=\"...\">...</div>",
   "extractedTextLength": 2840,
-  "targetPageCount": 1
+  "targetPageCount": 1,
+  "model": "gemini-3.8-flash"
 }
 ```
 
@@ -126,9 +134,9 @@ curl -X POST \
 ## Local Development & Setup
 
 ### Prerequisites
-- [Node.js](https://nodejs.org/) (v20 or higher)
+- [Node.js](https://nodejs.org/) (v22 or higher)
 - [npm](https://www.npmjs.com/)
-- [Wrangler CLI](https://developers.cloudflare.com/workers/wrangler/install-and-update/) (`npm install -g wrangler`)
+- [Wrangler CLI](https://developers.cloudflare.com/workers/wrangler/install-and-update/) (`npx wrangler`)
 
 ### 1. Clone & Install Dependencies
 ```bash
@@ -137,40 +145,24 @@ cd resume-optimizer
 npm install
 ```
 
-### 2. Generate TypeScript Bindings
+### 2. Configure Vertex AI Secrets
+
+The Worker authenticates directly against Google Cloud Vertex AI (`aiplatform.googleapis.com`) using either:
+- **`VERTEX_AI_CREDENTIALS_JSON`** *(recommended)*: GCP Service Account JSON or ADC `authorized_user` JSON.
+- **`VERTEX_AI_API_KEY`**: Vertex AI Express API key.
+
+Optional non-secret overrides in `wrangler.jsonc` (`vars`): `VERTEX_AI_MODEL` (default `gemini-3.8-flash`), `VERTEX_AI_LOCATION` (default `global`), `VERTEX_AI_PROJECT`.
+
+Set the production secret via Wrangler:
 ```bash
-npx wrangler types
+npx wrangler secret put VERTEX_AI_CREDENTIALS_JSON < ~/.config/gcloud/application_default_credentials.json
 ```
 
-### 3. Local Environment Variables
-Create a `.dev.vars` file in the project root for local development secrets:
-```env
-API_SECRET=your_local_secret_here
-CF_CLIENT_ID=your_cf_client_id
-CF_CLIENT_SECRET=your_cf_client_secret
-```
-
-### 4. Run Development Server
-Launch Cloudflare Wrangler's local development server:
+### 3. Type-Check, Test, and Deploy
 ```bash
-npm run dev
-```
-The API server will start locally at `http://localhost:8787/`.
-
-### 5. Run End-to-End Test Suite
-In a separate terminal window, execute the automated end-to-end integration test:
-```bash
-node test_worker.js
-```
-
----
-
-## CI/CD & Production Deployment
-
-Deployments to production are fully automated via GitHub Actions on every push to the `main` or `master` branches (defined in `.github/workflows/deploy.yml`).
-
-### Manual Deployment via Wrangler CLI
-```bash
+npm run cf-typegen
+npm run type-check
+npm test
 npm run deploy
 ```
 
@@ -178,9 +170,9 @@ npm run deploy
 
 ## Security & Privacy Commitments
 
-- **Zero Data Retention:** No uploaded PDF or image file contents are written to disk, database storage, or external logs.
-- **Sandboxed Execution:** All document parsing occurs within ephemeral V8 isolates.
-- **Strict Injection Protection:** Prompt templates sanitize untrusted text tags to prevent prompt injection or execution of embedded commands.
+- **Zero Data Retention:** No uploaded PDF or image file contents are written to disk, KV, database storage, or external logs.
+- **Sandboxed Execution:** All document parsing and multi-agent orchestration occur ephemerally within Cloudflare Workers V8 isolates.
+- **Strict Injection Protection:** Prompt templates isolate untrusted resume and job description inputs inside XML data tags.
 
 ---
 
