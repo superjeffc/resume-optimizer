@@ -85,11 +85,14 @@ let activeJobId = null;
 let activeFileName = "";
 let activePollAbortController = null;
 let wakePollSleep = null;
+let saveEditTimer = null;
 let currentCritiqueMarkdown = "";
 let currentResumeHtml = "";
+let currentExtractedTextLength = 0;
 let targetPageCount = 1;
 
 const ACTIVE_JOB_STORAGE_KEY = 'resumeOptimizerActiveJob';
+const SAVED_RESULT_STORAGE_KEY = 'resumeOptimizerSavedResult';
 const ACTIVE_JOB_MAX_AGE_MS = 20 * 60 * 1000;
 const cancelJobBtn = document.getElementById('cancel-job-btn');
 
@@ -128,6 +131,65 @@ function clearActiveJobMeta() {
   } catch {}
 }
 
+function saveLocalResult(payload) {
+  try {
+    localStorage.setItem(SAVED_RESULT_STORAGE_KEY, JSON.stringify(payload));
+    return true;
+  } catch (e) {
+    console.warn('Unable to persist completed result in localStorage:', e);
+    return false;
+  }
+}
+
+function loadLocalResult() {
+  try {
+    const raw = localStorage.getItem(SAVED_RESULT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || (typeof parsed.critiqueMarkdown !== 'string' && typeof parsed.resumeHtml !== 'string')) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function clearLocalResult() {
+  if (saveEditTimer) {
+    clearTimeout(saveEditTimer);
+    saveEditTimer = null;
+  }
+  try {
+    localStorage.removeItem(SAVED_RESULT_STORAGE_KEY);
+  } catch {}
+}
+
+function flushLocalEdits() {
+  if (!currentCritiqueMarkdown && !currentResumeHtml) return;
+  if (resultsCard && resultsCard.classList.contains('hidden')) return;
+  const editedHtml = syncLinksAndGetHtml();
+  if (editedHtml) {
+    currentResumeHtml = editedHtml;
+  }
+  saveLocalResult({
+    critiqueMarkdown: currentCritiqueMarkdown,
+    resumeHtml: currentResumeHtml,
+    targetPageCount,
+    extractedTextLength: currentExtractedTextLength,
+    fileName: activeFileName,
+    savedAt: Date.now()
+  });
+}
+
+function scheduleLocalEditSave() {
+  if (saveEditTimer) clearTimeout(saveEditTimer);
+  saveEditTimer = setTimeout(() => {
+    saveEditTimer = null;
+    flushLocalEdits();
+  }, 300);
+}
+
 function purgeServerJob(jobId) {
   if (!jobId) return;
   fetch(getStatusUrl(jobId), { method: 'DELETE', keepalive: true }).catch(() => {});
@@ -147,12 +209,15 @@ function stopActivePolling() {
 function triggerImmediatePollWakeup() {
   if (document.visibilityState === 'visible' && wakePollSleep) {
     wakePollSleep();
+  } else if (document.visibilityState === 'hidden') {
+    flushLocalEdits();
   }
 }
 
 document.addEventListener('visibilitychange', triggerImmediatePollWakeup);
 window.addEventListener('focus', triggerImmediatePollWakeup);
 window.addEventListener('pageshow', triggerImmediatePollWakeup);
+window.addEventListener('pagehide', flushLocalEdits);
 
 // Real-time subagent progress tracking DOM elements
 const loadingProgressBar = document.getElementById('loading-progress-bar');
@@ -456,37 +521,47 @@ function formatBytes(bytes) {
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
 }
 
-function renderOptimizationResult(data) {
-  const rawCritique = data.critique || "";
-  let critiquePart = rawCritique;
+function renderOptimizationResult(data, { persist = true, purgeJobId = null } = {}) {
+  let critiquePart = "";
   let resumeHtmlPart = "";
 
-  // Regular expression to match "=== REWRITTEN RESUME ===" case-insensitively, allowing variation in equals count or markdown formatting.
-  const delimiterRegex = /(?:#|\*|_)*\s*={3,}\s*REWRITTEN RESUME\s*={3,}\s*(?:#|\*|_)*/i;
-
-  if (delimiterRegex.test(rawCritique)) {
-    const parts = rawCritique.split(delimiterRegex);
-    critiquePart = parts[0].trim();
-    let rawHtml = parts[1].trim();
-
-    // Clean up markdown code blocks if the model wrapped the HTML response
-    rawHtml = rawHtml.replace(/^```(html)?/i, "").trim();
-    rawHtml = rawHtml.replace(/```$/, "").trim();
-
-    resumeHtmlPart = rawHtml;
+  if (typeof data.critiqueMarkdown === 'string' && typeof data.resumeHtml === 'string') {
+    critiquePart = data.critiqueMarkdown;
+    resumeHtmlPart = data.resumeHtml;
   } else {
+    const rawCritique = data.critique || "";
     critiquePart = rawCritique;
-    resumeHtmlPart = `
-      <div style="font-family: sans-serif; padding: 40px; text-align: center; color: #666;">
-        <p>No rewritten résumé generated. Check the Critique tab for recommendations.</p>
-      </div>
-    `;
+
+    // Regular expression to match "=== REWRITTEN RESUME ===" case-insensitively, allowing variation in equals count or markdown formatting.
+    const delimiterRegex = /(?:#|\*|_)*\s*={3,}\s*REWRITTEN RESUME\s*={3,}\s*(?:#|\*|_)*/i;
+
+    if (delimiterRegex.test(rawCritique)) {
+      const parts = rawCritique.split(delimiterRegex);
+      critiquePart = parts[0].trim();
+      let rawHtml = parts[1].trim();
+
+      // Clean up markdown code blocks if the model wrapped the HTML response
+      rawHtml = rawHtml.replace(/^```(html)?/i, "").trim();
+      rawHtml = rawHtml.replace(/```$/, "").trim();
+
+      resumeHtmlPart = rawHtml;
+    } else {
+      critiquePart = rawCritique;
+      resumeHtmlPart = `
+        <div style="font-family: sans-serif; padding: 40px; text-align: center; color: #666;">
+          <p>No rewritten résumé generated. Check the Critique tab for recommendations.</p>
+        </div>
+      `;
+    }
   }
 
   currentCritiqueMarkdown = critiquePart;
   currentResumeHtml = resumeHtmlPart;
-
+  currentExtractedTextLength = data.extractedTextLength || 0;
   targetPageCount = data.targetPageCount || 1;
+  if (data.fileName && !activeFileName) {
+    activeFileName = data.fileName;
+  }
 
   // Render Critique Markdown
   critiqueContent.innerHTML = marked.parse(currentCritiqueMarkdown);
@@ -502,13 +577,32 @@ function renderOptimizationResult(data) {
   }
 
   if (extractedMeta) {
-    extractedMeta.textContent = `Processed ${formatBytes(data.extractedTextLength || 0)} of raw résumé text`;
+    extractedMeta.textContent = `Processed ${formatBytes(currentExtractedTextLength)} of raw résumé text`;
   }
 
   // Transition to Results Card
   uploadCard.classList.add('hidden');
   loadingCard.classList.add('hidden');
   resultsCard.classList.remove('hidden');
+
+  if (persist) {
+    const savedLocally = saveLocalResult({
+      critiqueMarkdown: currentCritiqueMarkdown,
+      resumeHtml: currentResumeHtml,
+      targetPageCount,
+      extractedTextLength: currentExtractedTextLength,
+      fileName: activeFileName,
+      savedAt: Date.now()
+    });
+    // Once safely saved on this device, immediately clear the active job marker and wipe the server DO
+    if (savedLocally && purgeJobId) {
+      clearActiveJobMeta();
+      if (activeJobId === purgeJobId) {
+        activeJobId = null;
+      }
+      purgeServerJob(purgeJobId);
+    }
+  }
 }
 
 function sleepInterruptible(ms, signal) {
@@ -640,7 +734,8 @@ analyzeBtn.addEventListener('click', async () => {
     return;
   }
 
-  // Clear any previously completed job before starting a new one
+  // Clear any previously completed job or local result before starting a new one
+  clearLocalResult();
   if (activeJobId) {
     purgeServerJob(activeJobId);
     clearActiveJobMeta();
@@ -772,12 +867,14 @@ analyzeBtn.addEventListener('click', async () => {
         updateProgressUI(initialData);
         data = await pollBackgroundJob(jobId, { hasJobDesc: Boolean(jobDesc), isResume: false });
         if (!data) return; // Cancelled by user
+        renderOptimizationResult(data, { persist: true, purgeJobId: jobId });
+        return;
       } else {
         data = initialData;
       }
     }
 
-    renderOptimizationResult(data);
+    renderOptimizationResult(data, { persist: true });
 
   } catch (err) {
     console.error("Critique failed:", err);
@@ -788,35 +885,43 @@ analyzeBtn.addEventListener('click', async () => {
   }
 });
 
-// Resume any background job automatically when returning to the tab / reopening the PWA
+// Resume any background job or restore locally saved critique/edits when reopening the page
 async function resumeActiveJobIfPresent() {
-  const saved = loadActiveJobMeta();
-  if (!saved) return;
+  const savedJob = loadActiveJobMeta();
+  if (savedJob) {
+    activeJobId = savedJob.jobId;
+    activeFileName = savedJob.fileName || "";
 
-  activeJobId = saved.jobId;
-  activeFileName = saved.fileName || "";
+    uploadCard.classList.add('hidden');
+    resultsCard.classList.add('hidden');
+    loadingCard.classList.remove('hidden');
+    initLoadingUI(Boolean(savedJob.hasJobDesc));
+    if (loadingStep) {
+      loadingStep.textContent = 'Reconnecting to your background résumé optimization...';
+    }
 
-  uploadCard.classList.add('hidden');
-  resultsCard.classList.add('hidden');
-  loadingCard.classList.remove('hidden');
-  initLoadingUI(Boolean(saved.hasJobDesc));
-  if (loadingStep) {
-    loadingStep.textContent = 'Reconnecting to your background résumé optimization...';
+    try {
+      const data = await pollBackgroundJob(savedJob.jobId, {
+        hasJobDesc: Boolean(savedJob.hasJobDesc),
+        isResume: true
+      });
+      if (data) {
+        renderOptimizationResult(data, { persist: true, purgeJobId: savedJob.jobId });
+        return;
+      }
+    } catch (err) {
+      console.error('Resumed job failed:', err);
+      alert(`Résumé evaluation failed:\n${err.message || err}`);
+      loadingCard.classList.add('hidden');
+      uploadCard.classList.remove('hidden');
+      return;
+    }
   }
 
-  try {
-    const data = await pollBackgroundJob(saved.jobId, {
-      hasJobDesc: Boolean(saved.hasJobDesc),
-      isResume: true
-    });
-    if (data) {
-      renderOptimizationResult(data);
-    }
-  } catch (err) {
-    console.error('Resumed job failed:', err);
-    alert(`Résumé evaluation failed:\n${err.message || err}`);
-    loadingCard.classList.add('hidden');
-    uploadCard.classList.remove('hidden');
+  const localResult = loadLocalResult();
+  if (localResult) {
+    activeFileName = localResult.fileName || "";
+    renderOptimizationResult(localResult, { persist: false });
   }
 }
 
@@ -963,14 +1068,16 @@ if (downloadHtmlTopBtn) {
   downloadHtmlTopBtn.addEventListener('click', handleDownloadHtml);
 }
 
-// Reset critique flow & wipe ephemeral job state on server
+// Reset critique flow & wipe local + server ephemeral job state
 function resetToUploadView() {
   stopActivePolling();
+  clearLocalResult();
   if (activeJobId) {
     purgeServerJob(activeJobId);
     activeJobId = null;
   }
   activeFileName = "";
+  currentExtractedTextLength = 0;
   clearActiveJobMeta();
   loadingCard.classList.add('hidden');
   resultsCard.classList.add('hidden');
@@ -1159,9 +1266,10 @@ if (downloadPdfTopBtn) {
 
 
 
-// Sync edited link texts to their actual target href attributes in real-time as the user types
+// Sync edited link texts to their actual target href attributes and auto-save edits locally
 if (resumePreviewContent) {
   resumePreviewContent.addEventListener('input', () => {
-    syncLinksAndGetHtml();
+    currentResumeHtml = syncLinksAndGetHtml();
+    scheduleLocalEditSave();
   });
 }
