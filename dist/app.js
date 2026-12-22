@@ -67,9 +67,6 @@ const downloadHtmlTopBtn = document.getElementById('download-html-top-btn');
 const newCritiqueBtn = document.getElementById('new-critique-btn');
 
 
-// Turnstile widget DOM elements
-const turnstileContainer = document.getElementById('turnstile-container');
-
 // Tabs and Resume Preview DOM elements
 const tabCritiqueBtn = document.getElementById('tab-critique-btn');
 const tabResumeBtn = document.getElementById('tab-resume-btn');
@@ -356,7 +353,6 @@ function handleFileSelect(file) {
   
   fileInfo.classList.remove('hidden');
   analyzeBtn.classList.remove('hidden');
-  if (turnstileContainer) turnstileContainer.classList.remove('hidden');
 }
 
 function clearSelectedFile() {
@@ -364,8 +360,6 @@ function clearSelectedFile() {
   fileInput.value = '';
   fileInfo.classList.add('hidden');
   analyzeBtn.classList.add('hidden');
-  if (turnstileContainer) turnstileContainer.classList.add('hidden');
-  if (window.turnstile) window.turnstile.reset();
   if (jobDescInput) {
     jobDescInput.value = '';
     updateCharCount();
@@ -400,38 +394,6 @@ analyzeBtn.addEventListener('click', async () => {
   const jobDesc = jobDescInput ? jobDescInput.value.trim() : "";
   if (jobDesc.length > 10000) {
     alert("Job description is too long. The maximum limit is 10,000 characters.");
-    return;
-  }
-
-  // 1. Retrieve Turnstile token
-  const token = window.turnstile ? window.turnstile.getResponse() : "";
-  if (!token) {
-    alert("Please complete the Turnstile verification first.");
-    return;
-  }
-
-  // 2. Validate token against the siteverify Worker
-  try {
-    const verifyResponse = await fetch("https://turnstile-siteverify-cs-resume-critique.superjeffc.workers.dev", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token })
-    });
-
-    if (!verifyResponse.ok) {
-      throw new Error(`Verification service returned status ${verifyResponse.status}`);
-    }
-
-    const verifyData = await verifyResponse.json();
-    if (!verifyData.success) {
-      alert("Turnstile verification failed. Please try again.");
-      if (window.turnstile) window.turnstile.reset();
-      return;
-    }
-  } catch (err) {
-    console.error("Turnstile verification error:", err);
-    alert(`Verification failed: ${err.message || err}. Please try again.`);
-    if (window.turnstile) window.turnstile.reset();
     return;
   }
 
@@ -666,7 +628,6 @@ analyzeBtn.addEventListener('click', async () => {
   } catch (err) {
     console.error("Critique failed:", err);
     alert(`Résumé evaluation failed:\n${err.message || err}`);
-    if (window.turnstile) window.turnstile.reset();
     // Revert back to upload page
     loadingCard.classList.add('hidden');
     uploadCard.classList.remove('hidden');

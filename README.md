@@ -25,7 +25,7 @@ Unlike traditional platforms that upload user files to persistent third-party st
   - **Compliance Auditor & Linter Agent (Self-Correction Loop):** Audits generated HTML against strict formatting and density rules (`<ul>`/`<li>` bullets, `#000000` body text with `#004b93` links, relative `em` scaling, zero fabrication). Automatically retries up to 3 passes with structured feedback if validation fails.
 - **Resilient Scanned PDF & Image OCR Fallback:** Uses Cloudflare Workers AI `toMarkdown` for fast native extraction, automatically falling back to **Vertex AI Gemini Vision** multimodal transcription (and `/DCTDecode` JPEG stream extraction) for scanned PDFs and image uploads.
 - **Interactive In-Browser Editor & Print-Ready PDF Export:** Outputs `contenteditable="true"` HTML with live link synchronization and dynamic binary-search print scaling.
-- **Bot Protection:** Integrated with Cloudflare Turnstile (`resume.superjeffc.com`) to block automated abuse.
+- **Access Control:** Protected at the edge by Cloudflare Zero Trust Access (`email-personal` policy) with `workers.dev` and preview URLs disabled.
 
 ---
 
@@ -83,7 +83,7 @@ flowchart TD
 | **Runtime & Hosting** | Cloudflare Workers (V8 Isolates + Static Assets), TypeScript |
 | **AI & LLM Services** | Google Cloud Vertex AI (`gemini-3.8-flash` via OAuth2/ADC/SA or API key), Cloudflare Workers AI (`toMarkdown`) |
 | **Frontend UI & PWA** | HTML5, Tailwind CSS v4, `marked.js`, Web App Manifest & Service Worker (`/sw.js`) |
-| **Security & Utilities** | Cloudflare Turnstile, Web Crypto RS256 OAuth2 JWT signing |
+| **Security & Utilities** | Cloudflare Zero Trust Access, Web Crypto RS256 OAuth2 JWT signing |
 | **Testing & CI/CD** | Vitest, TypeScript strict checking, GitHub Actions (`wrangler-action@v3`) |
 
 ---
