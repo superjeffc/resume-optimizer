@@ -46,7 +46,7 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       fetch(req)
         .then((res) => {
-          if (res.ok) {
+          if (res.ok && !res.redirected && res.type === "basic") {
             const copy = res.clone();
             const cacheKey = req.mode === "navigate" ? "/" : req;
             void caches.open(CACHE_NAME).then((cache) => cache.put(cacheKey, copy));
@@ -67,7 +67,7 @@ self.addEventListener("fetch", (event) => {
     caches.match(req).then((cached) => {
       const networkFetch = fetch(req)
         .then((res) => {
-          if (res.ok) {
+          if (res.ok && !res.redirected && res.type === "basic") {
             const copy = res.clone();
             void caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
           }
