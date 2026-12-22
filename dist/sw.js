@@ -1,4 +1,4 @@
-const CACHE_NAME = "superjeffc-resume-v1";
+const CACHE_NAME = "superjeffc-resume-v2";
 const PRECACHE_URLS = [
   "/",
   "/site.webmanifest",
