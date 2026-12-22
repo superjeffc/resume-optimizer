@@ -14,7 +14,7 @@ Unlike traditional platforms that upload user files to persistent third-party st
 
 ## Key Technical & Architectural Features
 
-- **Ephemeral & Zero Persistent Storage:** Processes uploaded PDF and image binaries strictly in-memory (`ArrayBuffer` / `Uint8Array`) and streams real-time progress directly over NDJSON. Raw résumé files and outputs are never written to disk, KV, or database storage.
+- **Ephemeral Background Execution & Auto-Wipe:** Runs the multi-agent pipeline inside a per-job **Cloudflare Durable Object** alarm so mobile users can switch apps, lock their screen, or reopen the PWA and automatically resume their results. Raw résumé text is scrubbed immediately once processing finishes, and all temporary job state auto-wipes after 15 minutes (or immediately when clicking *Upload Another Résumé*).
 - **Unified Cloudflare Worker (`resume.superjeffc.com`):** Serves both the installable PWA frontend (`./dist` Static Assets) and the `/api/*` backend from a single Cloudflare Worker bound to the `resume.superjeffc.com` custom domain.
 - **Autonomous Multi-Agent Vertex AI Pipeline (`gemini-3.8-flash`):**
   - **Parallel Specialized Critics:** Evaluates résumé input concurrently across up to 3 specialized dimensions:
@@ -100,10 +100,11 @@ Returns Vertex AI configuration diagnostics (model, location, auth mode; never e
 
 **`POST /api/`** (or **`POST /api/optimize`**)
 
-Processes a PDF or image résumé and returns an executive critique alongside an optimized, editable HTML rewrite.
-
-- Send `Accept: application/x-ndjson` (or `?stream=true`) for real-time NDJSON progress events (`progress`, `ping`, `complete`, `error`).
-- Omit `Accept: application/x-ndjson` (or pass `?sync=true`) for a direct JSON response.
+Processes a PDF or image résumé and runs the multi-agent pipeline:
+- **Default:** Extracts text immediately, starts an ephemeral background **Cloudflare Durable Object** job, and returns `202 Accepted` with `{ job_id, status: "processing", ... }`.
+- **`GET /api/status/:jobId`:** Poll live subagent progress and retrieve the finished `{ critique, extractedTextLength, targetPageCount, model }`.
+- **`DELETE /api/status/:jobId`:** Immediately purge ephemeral job state (also auto-wiped via alarm after 15 minutes).
+- Pass `?stream=true` (or `Accept: application/x-ndjson`) for direct NDJSON streaming, or `?sync=true` for a direct synchronous JSON response.
 
 #### Form-Data Parameters
 | Field | Type | Required | Description |

@@ -81,9 +81,78 @@ const charCount = document.getElementById('char-count');
 const charLimitWarning = document.getElementById('char-limit-warning');
 
 let selectedFile = null;
+let activeJobId = null;
+let activeFileName = "";
+let activePollAbortController = null;
+let wakePollSleep = null;
 let currentCritiqueMarkdown = "";
 let currentResumeHtml = "";
 let targetPageCount = 1;
+
+const ACTIVE_JOB_STORAGE_KEY = 'resumeOptimizerActiveJob';
+const ACTIVE_JOB_MAX_AGE_MS = 20 * 60 * 1000;
+const cancelJobBtn = document.getElementById('cancel-job-btn');
+
+function getStatusUrl(jobId) {
+  const statusPath = API_URL.endsWith('/') ? `${API_URL}status/` : `${API_URL}/status/`;
+  return new URL(`${statusPath}${encodeURIComponent(jobId)}`, window.location.origin).toString();
+}
+
+function saveActiveJobMeta(meta) {
+  try {
+    localStorage.setItem(ACTIVE_JOB_STORAGE_KEY, JSON.stringify(meta));
+  } catch (e) {
+    console.warn('Unable to persist active job in localStorage:', e);
+  }
+}
+
+function loadActiveJobMeta() {
+  try {
+    const raw = localStorage.getItem(ACTIVE_JOB_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed.jobId !== 'string') return null;
+    if (parsed.startedAt && Date.now() - parsed.startedAt > ACTIVE_JOB_MAX_AGE_MS) {
+      localStorage.removeItem(ACTIVE_JOB_STORAGE_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function clearActiveJobMeta() {
+  try {
+    localStorage.removeItem(ACTIVE_JOB_STORAGE_KEY);
+  } catch {}
+}
+
+function purgeServerJob(jobId) {
+  if (!jobId) return;
+  fetch(getStatusUrl(jobId), { method: 'DELETE', keepalive: true }).catch(() => {});
+}
+
+function stopActivePolling() {
+  if (activePollAbortController) {
+    activePollAbortController.abort();
+    activePollAbortController = null;
+  }
+  if (wakePollSleep) {
+    wakePollSleep();
+    wakePollSleep = null;
+  }
+}
+
+function triggerImmediatePollWakeup() {
+  if (document.visibilityState === 'visible' && wakePollSleep) {
+    wakePollSleep();
+  }
+}
+
+document.addEventListener('visibilitychange', triggerImmediatePollWakeup);
+window.addEventListener('focus', triggerImmediatePollWakeup);
+window.addEventListener('pageshow', triggerImmediatePollWakeup);
 
 // Real-time subagent progress tracking DOM elements
 const loadingProgressBar = document.getElementById('loading-progress-bar');
@@ -387,6 +456,180 @@ function formatBytes(bytes) {
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
 }
 
+function renderOptimizationResult(data) {
+  const rawCritique = data.critique || "";
+  let critiquePart = rawCritique;
+  let resumeHtmlPart = "";
+
+  // Regular expression to match "=== REWRITTEN RESUME ===" case-insensitively, allowing variation in equals count or markdown formatting.
+  const delimiterRegex = /(?:#|\*|_)*\s*={3,}\s*REWRITTEN RESUME\s*={3,}\s*(?:#|\*|_)*/i;
+
+  if (delimiterRegex.test(rawCritique)) {
+    const parts = rawCritique.split(delimiterRegex);
+    critiquePart = parts[0].trim();
+    let rawHtml = parts[1].trim();
+
+    // Clean up markdown code blocks if the model wrapped the HTML response
+    rawHtml = rawHtml.replace(/^```(html)?/i, "").trim();
+    rawHtml = rawHtml.replace(/```$/, "").trim();
+
+    resumeHtmlPart = rawHtml;
+  } else {
+    critiquePart = rawCritique;
+    resumeHtmlPart = `
+      <div style="font-family: sans-serif; padding: 40px; text-align: center; color: #666;">
+        <p>No rewritten résumé generated. Check the Critique tab for recommendations.</p>
+      </div>
+    `;
+  }
+
+  currentCritiqueMarkdown = critiquePart;
+  currentResumeHtml = resumeHtmlPart;
+
+  targetPageCount = data.targetPageCount || 1;
+
+  // Render Critique Markdown
+  critiqueContent.innerHTML = marked.parse(currentCritiqueMarkdown);
+
+  // Render Rewritten HTML Resume
+  if (resumePreviewContent) {
+    resumePreviewContent.innerHTML = resumeHtmlPart || `
+      <div style="font-family: sans-serif; padding: 40px; text-align: center; color: #666;">
+        <p>No rewritten résumé generated. Check the Critique tab for recommendations.</p>
+      </div>
+    `;
+    fitToPageTarget(resumePreviewContent, targetPageCount);
+  }
+
+  if (extractedMeta) {
+    extractedMeta.textContent = `Processed ${formatBytes(data.extractedTextLength || 0)} of raw résumé text`;
+  }
+
+  // Transition to Results Card
+  uploadCard.classList.add('hidden');
+  loadingCard.classList.add('hidden');
+  resultsCard.classList.remove('hidden');
+}
+
+function sleepInterruptible(ms, signal) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (wakePollSleep === finish) wakePollSleep = null;
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    wakePollSleep = finish;
+    signal?.addEventListener('abort', finish, { once: true });
+  });
+}
+
+async function pollBackgroundJob(jobId, { hasJobDesc = false, isResume = false } = {}) {
+  stopActivePolling();
+  const controller = new AbortController();
+  activePollAbortController = controller;
+  activeJobId = jobId;
+
+  const statusUrl = getStatusUrl(jobId);
+  const pollIntervalMs = 2000;
+  const maxPollDurationMs = 15 * 60 * 1000;
+  const startTime = Date.now();
+  let firstPoll = true;
+
+  while (!controller.signal.aborted) {
+    if (Date.now() - startTime > maxPollDurationMs) {
+      clearActiveJobMeta();
+      activeJobId = null;
+      throw new Error('Analysis timed out after 15 minutes. Please try again.');
+    }
+
+    if (!firstPoll) {
+      await sleepInterruptible(pollIntervalMs, controller.signal);
+      if (controller.signal.aborted) return null;
+    }
+    firstPoll = false;
+
+    let statusRes;
+    try {
+      statusRes = await fetch(statusUrl, {
+        cache: 'no-store',
+        signal: controller.signal
+      });
+    } catch (fetchErr) {
+      if (controller.signal.aborted) return null;
+      console.warn('Network error during status poll, will retry:', fetchErr);
+      continue;
+    }
+
+    // Handle expired Cloudflare Access session cleanly
+    const respType = statusRes.headers.get('content-type') || '';
+    if (statusRes.redirected || (!respType.includes('application/json') && statusRes.status === 200)) {
+      window.location.reload();
+      return null;
+    }
+
+    if (!statusRes.ok) {
+      if (statusRes.status === 404) {
+        clearActiveJobMeta();
+        activeJobId = null;
+        if (isResume) {
+          // Silently return to upload view if an older stored job expired after 15 min
+          loadingCard.classList.add('hidden');
+          resultsCard.classList.add('hidden');
+          uploadCard.classList.remove('hidden');
+          return null;
+        }
+        throw new Error('Job expired or was not found on the server.');
+      }
+      console.warn(`Status polling received HTTP ${statusRes.status}, will retry...`);
+      continue;
+    }
+
+    const jobStatus = await statusRes.json();
+    if (jobStatus.fileName && !activeFileName) {
+      activeFileName = jobStatus.fileName;
+    }
+
+    // Ensure the checklist matches whether this job included a job description
+    if (typeof jobStatus.hasJobDescription === 'boolean') {
+      const hasAtsDom = Boolean(document.getElementById('step-ats'));
+      if (jobStatus.hasJobDescription !== hasAtsDom) {
+        initLoadingUI(jobStatus.hasJobDescription);
+      }
+    }
+
+    updateProgressUI(jobStatus);
+
+    if (jobStatus.status === 'complete') {
+      const resultData = jobStatus.result || jobStatus;
+      updateProgressUI({
+        status: 'complete',
+        percent: 100,
+        completedAgents: jobStatus.totalAgents || (hasJobDesc ? 5 : 4),
+        totalAgents: jobStatus.totalAgents || (hasJobDesc ? 5 : 4),
+        message: 'Optimization complete! Finalizing optimized résumé...'
+      });
+      if (!isResume) {
+        await sleepInterruptible(600, controller.signal);
+      }
+      if (controller.signal.aborted) return null;
+      activePollAbortController = null;
+      return resultData;
+    } else if (jobStatus.status === 'error') {
+      clearActiveJobMeta();
+      activeJobId = null;
+      activePollAbortController = null;
+      throw new Error(jobStatus.error || 'Optimization pipeline encountered an error.');
+    }
+  }
+
+  return null;
+}
+
 // Start analysis upload process
 analyzeBtn.addEventListener('click', async () => {
   if (!selectedFile) return;
@@ -397,15 +640,24 @@ analyzeBtn.addEventListener('click', async () => {
     return;
   }
 
+  // Clear any previously completed job before starting a new one
+  if (activeJobId) {
+    purgeServerJob(activeJobId);
+    clearActiveJobMeta();
+    activeJobId = null;
+  }
+  activeFileName = selectedFile.name;
+
   // Show Loading Screen
   uploadCard.classList.add('hidden');
+  resultsCard.classList.add('hidden');
   loadingCard.classList.remove('hidden');
-  
+
   initLoadingUI(Boolean(jobDesc));
 
   const formData = new FormData();
   formData.append('resume', selectedFile);
-  
+
   if (jobDesc) {
     formData.append('jobDescription', jobDesc);
   }
@@ -413,9 +665,11 @@ analyzeBtn.addEventListener('click', async () => {
   try {
     updateProgressUI({
       stage: 'extraction',
+      activeStages: ['extraction'],
+      completedStages: [],
       completedAgents: 0,
       totalAgents: jobDesc ? 5 : 4,
-      percent: 5,
+      percent: 10,
       message: 'Extracting text and analyzing document structure...'
     });
 
@@ -423,7 +677,7 @@ analyzeBtn.addEventListener('click', async () => {
     const response = await fetch(postUrl.toString(), {
       method: 'POST',
       headers: {
-        'Accept': 'application/x-ndjson'
+        'Accept': 'application/json'
       },
       body: formData
     });
@@ -472,7 +726,7 @@ analyzeBtn.addEventListener('click', async () => {
             percent: 100,
             message: 'Optimization complete! Finalizing optimized résumé...'
           });
-          await new Promise(resolve => setTimeout(resolve, 800));
+          await new Promise(resolve => setTimeout(resolve, 600));
           data = parsed;
         } else if (parsed.type === 'error') {
           throw new Error(parsed.error || 'Agent evaluation failed.');
@@ -485,7 +739,7 @@ analyzeBtn.addEventListener('click', async () => {
 
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split('\n');
-        buffer = lines.pop(); // keep last partial line in buffer
+        buffer = lines.pop();
 
         for (const line of lines) {
           await processNdjsonLine(line);
@@ -507,123 +761,23 @@ analyzeBtn.addEventListener('click', async () => {
         throw new Error(`Failed to parse API response as JSON: ${parseErr.message}`);
       }
 
-      // Asynchronous background job (Default flow - eliminates Cloudflare 524 timeouts)
       if (initialData.job_id || initialData.jobId) {
         const jobId = initialData.job_id || initialData.jobId;
-        updateProgressUI({
-          stage: 'extraction_done',
-          completedAgents: 0,
-          totalAgents: initialData.totalAgents || (jobDesc ? 5 : 4),
-          percent: 15,
-          message: 'Document extracted. Enqueued for multi-agent evaluation...'
+        saveActiveJobMeta({
+          jobId,
+          fileName: activeFileName,
+          hasJobDesc: Boolean(jobDesc),
+          startedAt: Date.now()
         });
-
-        const statusPath = API_URL.endsWith('/') ? `${API_URL}status/` : `${API_URL}/status/`;
-        const statusUrl = new URL(`${statusPath}${encodeURIComponent(jobId)}`, window.location.origin).toString();
-
-        const pollIntervalMs = 2000;
-        const maxPollDurationMs = 15 * 60 * 1000; // 15-minute safety threshold
-        const startTime = Date.now();
-
-        while (true) {
-          if (Date.now() - startTime > maxPollDurationMs) {
-            throw new Error('Analysis timed out after 15 minutes. Please try again.');
-          }
-
-          await new Promise(resolve => setTimeout(resolve, pollIntervalMs));
-
-          let statusRes;
-          try {
-            statusRes = await fetch(statusUrl);
-          } catch (fetchErr) {
-            console.warn('Network error during status poll, will retry:', fetchErr);
-            continue;
-          }
-
-          if (!statusRes.ok) {
-            if (statusRes.status === 404) {
-              throw new Error('Job was not found on the server.');
-            }
-            console.warn(`Status polling received HTTP ${statusRes.status}, will retry...`);
-            continue;
-          }
-
-          const jobStatus = await statusRes.json();
-          updateProgressUI(jobStatus);
-
-          if (jobStatus.status === 'complete') {
-            data = jobStatus.result || jobStatus;
-            updateProgressUI({
-              status: 'complete',
-              percent: 100,
-              completedAgents: jobStatus.totalAgents || (jobDesc ? 5 : 4),
-              totalAgents: jobStatus.totalAgents || (jobDesc ? 5 : 4),
-              message: 'Optimization complete! Finalizing optimized résumé...'
-            });
-            // Give user a brief moment (800ms) to see all subagents in the green Done state
-            await new Promise(resolve => setTimeout(resolve, 800));
-            break;
-          } else if (jobStatus.status === 'error') {
-            throw new Error(jobStatus.error || 'Optimization pipeline encountered an error.');
-          }
-        }
+        updateProgressUI(initialData);
+        data = await pollBackgroundJob(jobId, { hasJobDesc: Boolean(jobDesc), isResume: false });
+        if (!data) return; // Cancelled by user
       } else {
-        // Direct synchronous response
         data = initialData;
       }
     }
 
-    const rawCritique = data.critique || "";
-    let critiquePart = rawCritique;
-    let resumeHtmlPart = "";
-
-    // Regular expression to match "=== REWRITTEN RESUME ===" case-insensitively, allowing variation in equals count or markdown formatting.
-    const delimiterRegex = /(?:#|\*|_)*\s*={3,}\s*REWRITTEN RESUME\s*={3,}\s*(?:#|\*|_)*/i;
-    
-    if (delimiterRegex.test(rawCritique)) {
-      const parts = rawCritique.split(delimiterRegex);
-      critiquePart = parts[0].trim();
-      let rawHtml = parts[1].trim();
-      
-      // Clean up markdown code blocks if the model wrapped the HTML response
-      rawHtml = rawHtml.replace(/^```(html)?/i, "").trim();
-      rawHtml = rawHtml.replace(/```$/, "").trim();
-      
-      resumeHtmlPart = rawHtml;
-    } else {
-      critiquePart = rawCritique;
-      resumeHtmlPart = `
-        <div style="font-family: sans-serif; padding: 40px; text-align: center; color: #666;">
-          <p>No rewritten résumé generated. Check the Critique tab for recommendations.</p>
-        </div>
-      `;
-    }
-
-    currentCritiqueMarkdown = critiquePart;
-    currentResumeHtml = resumeHtmlPart;
-
-    targetPageCount = data.targetPageCount || 1;
-    
-    // Render Critique Markdown
-    critiqueContent.innerHTML = marked.parse(currentCritiqueMarkdown);
-    
-    // Render Rewritten HTML Resume
-    if (resumePreviewContent) {
-      resumePreviewContent.innerHTML = resumeHtmlPart || `
-        <div style="font-family: sans-serif; padding: 40px; text-align: center; color: #666;">
-          <p>No rewritten résumé generated. Check the Critique tab for recommendations.</p>
-        </div>
-      `;
-      fitToPageTarget(resumePreviewContent, targetPageCount);
-    }
-    
-    if (extractedMeta) {
-      extractedMeta.textContent = `Processed ${formatBytes(data.extractedTextLength || 0)} of raw résumé text`;
-    }
-
-    // Transition to Results Card
-    loadingCard.classList.add('hidden');
-    resultsCard.classList.remove('hidden');
+    renderOptimizationResult(data);
 
   } catch (err) {
     console.error("Critique failed:", err);
@@ -632,6 +786,42 @@ analyzeBtn.addEventListener('click', async () => {
     loadingCard.classList.add('hidden');
     uploadCard.classList.remove('hidden');
   }
+});
+
+// Resume any background job automatically when returning to the tab / reopening the PWA
+async function resumeActiveJobIfPresent() {
+  const saved = loadActiveJobMeta();
+  if (!saved) return;
+
+  activeJobId = saved.jobId;
+  activeFileName = saved.fileName || "";
+
+  uploadCard.classList.add('hidden');
+  resultsCard.classList.add('hidden');
+  loadingCard.classList.remove('hidden');
+  initLoadingUI(Boolean(saved.hasJobDesc));
+  if (loadingStep) {
+    loadingStep.textContent = 'Reconnecting to your background résumé optimization...';
+  }
+
+  try {
+    const data = await pollBackgroundJob(saved.jobId, {
+      hasJobDesc: Boolean(saved.hasJobDesc),
+      isResume: true
+    });
+    if (data) {
+      renderOptimizationResult(data);
+    }
+  } catch (err) {
+    console.error('Resumed job failed:', err);
+    alert(`Résumé evaluation failed:\n${err.message || err}`);
+    loadingCard.classList.add('hidden');
+    uploadCard.classList.remove('hidden');
+  }
+}
+
+window.addEventListener('DOMContentLoaded', () => {
+  void resumeActiveJobIfPresent();
 });
 
 // Instantaneous client-side font sizing refinement loop to match targeted page height
@@ -756,7 +946,8 @@ function handleDownloadHtml() {
   const link = document.createElement('a');
   link.href = url;
   
-  const originalName = selectedFile ? selectedFile.name.replace(/\.(pdf|png|jpe?g)$/i, '') : 'résumé';
+  const sourceFileName = selectedFile ? selectedFile.name : activeFileName;
+  const originalName = sourceFileName ? sourceFileName.replace(/\.(pdf|png|jpe?g|webp)$/i, '') : 'résumé';
   link.setAttribute('download', `${originalName}_optimized.html`);
   link.style.visibility = 'hidden';
   document.body.appendChild(link);
@@ -772,12 +963,25 @@ if (downloadHtmlTopBtn) {
   downloadHtmlTopBtn.addEventListener('click', handleDownloadHtml);
 }
 
-// Reset critique flow
-newCritiqueBtn.addEventListener('click', () => {
+// Reset critique flow & wipe ephemeral job state on server
+function resetToUploadView() {
+  stopActivePolling();
+  if (activeJobId) {
+    purgeServerJob(activeJobId);
+    activeJobId = null;
+  }
+  activeFileName = "";
+  clearActiveJobMeta();
+  loadingCard.classList.add('hidden');
   resultsCard.classList.add('hidden');
   clearSelectedFile();
   uploadCard.classList.remove('hidden');
-});
+}
+
+newCritiqueBtn.addEventListener('click', resetToUploadView);
+if (cancelJobBtn) {
+  cancelJobBtn.addEventListener('click', resetToUploadView);
+}
 
 // Tab Switching
 if (tabCritiqueBtn && tabResumeBtn && critiquePanel && resumePanel) {
@@ -813,7 +1017,8 @@ function handlePrintPdf() {
   if (nameEl && nameEl.textContent.trim()) {
     candidateName = nameEl.textContent.trim();
   } else {
-    candidateName = selectedFile ? selectedFile.name.replace(/\.(pdf|png|jpe?g)$/i, '').replace(/[_-]/g, ' ') : 'Optimized';
+    const sourceFileName = selectedFile ? selectedFile.name : activeFileName;
+    candidateName = sourceFileName ? sourceFileName.replace(/\.(pdf|png|jpe?g|webp)$/i, '').replace(/[_-]/g, ' ') : 'Optimized';
   }
   // Capitalize name cleanly to Title Case
   const formattedName = candidateName

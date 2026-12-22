@@ -21,6 +21,20 @@
   "ai": {
     "binding": "AI"
   },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "RESUME_JOBS",
+        "class_name": "ResumeJobDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ResumeJobDO"]
+    }
+  ],
   "vars": {
     "VERTEX_AI_MODEL": "gemini-3.8-flash",
     "VERTEX_AI_LOCATION": "global"
