@@ -5,6 +5,13 @@ import {
   type ProgressUpdate,
 } from "./pipeline";
 import { getVertexAiConfig } from "./vertex-ai";
+import {
+  consumeVertexDailyQuota,
+  readVertexDailyQuotaStatus,
+  refundVertexDailyQuota,
+  type VertexDailyQuotaResult,
+  type VertexDailyQuotaStatus,
+} from "./vertex-quota";
 
 export const JOB_RETENTION_TTL_MS = 15 * 60 * 1000; // Auto-wipe 15 minutes after completion/error
 const STALE_PROCESSING_MS = 5 * 60 * 1000; // Safety threshold if DO was unexpectedly evicted mid-run
@@ -162,6 +169,17 @@ export class ResumeJobDO extends DurableObject<Env> {
         INSERT INTO _sql_schema_migrations (id) VALUES (1);
       `);
     }
+
+    if (currentVersion < 2) {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS vertex_daily_quota (
+          day_key TEXT PRIMARY KEY,
+          used INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+        INSERT INTO _sql_schema_migrations (id) VALUES (2);
+      `);
+    }
   }
 
   private loadJobRow(): JobRow | null {
@@ -262,9 +280,38 @@ export class ResumeJobDO extends DurableObject<Env> {
   }
 
   async purge(): Promise<{ purged: boolean }> {
+    this.ensureSchema();
+    // Defense in depth: never wipe the dedicated daily quota counter instance via purge()
+    const quotaRows = this.ctx.storage.sql
+      .exec<{ day_key: string }>("SELECT day_key FROM vertex_daily_quota LIMIT 1")
+      .toArray();
+    if (quotaRows.length > 0) {
+      return { purged: false };
+    }
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
     return { purged: true };
+  }
+
+  async consumeVertexJobQuota(
+    limit: number,
+    nowMs = Date.now()
+  ): Promise<VertexDailyQuotaResult> {
+    this.ensureSchema();
+    return consumeVertexDailyQuota(this.ctx.storage.sql, limit, nowMs);
+  }
+
+  async refundVertexJobQuota(dayKey: string, nowMs = Date.now()): Promise<void> {
+    this.ensureSchema();
+    refundVertexDailyQuota(this.ctx.storage.sql, dayKey, nowMs);
+  }
+
+  async getVertexJobQuotaStatus(
+    limit: number,
+    nowMs = Date.now()
+  ): Promise<VertexDailyQuotaStatus> {
+    this.ensureSchema();
+    return readVertexDailyQuotaStatus(this.ctx.storage.sql, limit, nowMs);
   }
 
   private persistProgress(jobId: string, update: ProgressUpdate): void {

@@ -2,6 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import worker, { ResumeJobDO } from "../src/index";
 import { JOB_RETENTION_TTL_MS, type ResumeJobStatus } from "../src/resume-job-do";
 import { clearVertexTokenCacheForTests } from "../src/vertex-ai";
+import {
+  consumeVertexDailyQuota,
+  readVertexDailyQuotaStatus,
+  refundVertexDailyQuota,
+  VERTEX_QUOTA_DO_NAME,
+  type SqlStorageLike,
+} from "../src/vertex-quota";
 
 const SAMPLE_RESUME_MD = `# Alex Rivera
 Email: alex@example.com | GitHub: github.com/alexrivera | LinkedIn: linkedin.com/in/alexrivera
@@ -31,6 +38,7 @@ const VALID_REWRITTEN_HTML = `<div contenteditable="true" style="font-family: Ar
 function createMockDurableObjectState() {
   let schemaVersion = 0;
   let jobRow: Record<string, unknown> | null = null;
+  const quotaRows = new Map<string, { used: number; updated_at: number }>();
   let scheduledAlarm: number | null = null;
   let deleteAllCalls = 0;
 
@@ -48,7 +56,54 @@ function createMockDurableObjectState() {
         };
       }
       if (normalized.includes("CREATE TABLE IF NOT EXISTS job_state")) {
-        schemaVersion = 1;
+        schemaVersion = Math.max(schemaVersion, 1);
+        return { toArray: () => [], one: () => ({}) };
+      }
+      if (normalized.includes("CREATE TABLE IF NOT EXISTS vertex_daily_quota")) {
+        schemaVersion = Math.max(schemaVersion, 2);
+        return { toArray: () => [], one: () => ({}) };
+      }
+      if (normalized.startsWith("SELECT day_key FROM vertex_daily_quota LIMIT 1")) {
+        const firstKey = quotaRows.keys().next().value;
+        return {
+          toArray: () => (firstKey ? [{ day_key: firstKey }] : []),
+          one: () => (firstKey ? { day_key: firstKey } : undefined),
+        };
+      }
+      if (normalized.startsWith("SELECT used FROM vertex_daily_quota WHERE day_key = ?")) {
+        const hit = quotaRows.get(String(bindings[0]));
+        return {
+          toArray: () => (hit ? [{ used: hit.used }] : []),
+          one: () => (hit ? { used: hit.used } : undefined),
+        };
+      }
+      if (normalized.startsWith("INSERT INTO vertex_daily_quota")) {
+        const dayKey = String(bindings[0]);
+        const updatedAt = Number(bindings[1]);
+        const existing = quotaRows.get(dayKey);
+        quotaRows.set(dayKey, {
+          used: (existing?.used ?? 0) + 1,
+          updated_at: updatedAt,
+        });
+        return { toArray: () => [], one: () => ({}) };
+      }
+      if (normalized.startsWith("DELETE FROM vertex_daily_quota WHERE updated_at < ?")) {
+        const cutoff = Number(bindings[0]);
+        for (const [k, v] of quotaRows.entries()) {
+          if (v.updated_at < cutoff) quotaRows.delete(k);
+        }
+        return { toArray: () => [], one: () => ({}) };
+      }
+      if (normalized.startsWith("UPDATE vertex_daily_quota")) {
+        const updatedAt = Number(bindings[0]);
+        const dayKey = String(bindings[1]);
+        const existing = quotaRows.get(dayKey);
+        if (existing) {
+          quotaRows.set(dayKey, {
+            used: Math.max(0, existing.used - 1),
+            updated_at: updatedAt,
+          });
+        }
         return { toArray: () => [], one: () => ({}) };
       }
       if (normalized.startsWith("SELECT * FROM job_state")) {
@@ -188,8 +243,12 @@ function createMockDurableObjectState() {
   };
 }
 
-function createMockEnv(overrides: Partial<Env> = {}): Env {
+function createMockEnv(
+  overrides: Partial<Omit<Env, "VERTEX_DAILY_JOB_CAP">> & { VERTEX_DAILY_JOB_CAP?: string } = {}
+): Env {
   const jobs = new Map<string, ResumeJobStatus>();
+  const quotaDo = createMockDurableObjectState();
+  const quotaSql = quotaDo.state.storage.sql as unknown as SqlStorageLike;
 
   const mockNamespace = {
     getByName: vi.fn((name: string) => ({
@@ -227,6 +286,15 @@ function createMockEnv(overrides: Partial<Env> = {}): Env {
         jobs.delete(name);
         return { purged: true };
       }),
+      consumeVertexJobQuota: vi.fn(async (limit: number, nowMs = Date.now()) =>
+        consumeVertexDailyQuota(quotaSql, limit, nowMs)
+      ),
+      refundVertexJobQuota: vi.fn(async (dayKey: string, nowMs = Date.now()) =>
+        refundVertexDailyQuota(quotaSql, dayKey, nowMs)
+      ),
+      getVertexJobQuotaStatus: vi.fn(async (limit: number, nowMs = Date.now()) =>
+        readVertexDailyQuotaStatus(quotaSql, limit, nowMs)
+      ),
     })),
   } as unknown as DurableObjectNamespace<ResumeJobDO>;
 
@@ -240,6 +308,7 @@ function createMockEnv(overrides: Partial<Env> = {}): Env {
     RESUME_JOBS: mockNamespace,
     VERTEX_AI_MODEL: "gemini-3.8-flash",
     VERTEX_AI_LOCATION: "global",
+    VERTEX_DAILY_JOB_CAP: "25",
     VERTEX_AI_API_KEY: "test-vertex-key",
     ...overrides,
   } as Env;
@@ -309,11 +378,71 @@ describe("superjeffc-resume Worker", () => {
       service: "superjeffc-resume",
       provider: "vertex-ai",
       backgroundJobs: true,
+      dailyJobCap: 25,
       configured: true,
       authMode: "api_key",
       model: "gemini-3.8-flash",
       location: "global",
     });
+    expect(data.vertexDailyQuota).toMatchObject({
+      used: 0,
+      limit: 25,
+      remaining: 25,
+    });
+  });
+
+  it("enforces daily Vertex AI job cap across modes and rejects quota DO purge attempts", async () => {
+    const env = createMockEnv({ VERTEX_DAILY_JOB_CAP: "2" });
+
+    const makePost = () => {
+      const form = new FormData();
+      form.append("resume", new File(["%PDF-1.4 mock"], "alex_resume.pdf", { type: "application/pdf" }));
+      return new Request("https://resume.superjeffc.com/api/", { method: "POST", body: form });
+    };
+
+    const r1 = await worker.fetch(makePost(), env, mockCtx);
+    expect(r1.status).toBe(202);
+    expect(r1.headers.get("X-Vertex-Quota-Used")).toBe("1");
+    expect(r1.headers.get("X-Vertex-Quota-Remaining")).toBe("1");
+
+    const r2 = await worker.fetch(makePost(), env, mockCtx);
+    expect(r2.status).toBe(202);
+    expect(r2.headers.get("X-Vertex-Quota-Used")).toBe("2");
+    expect(r2.headers.get("X-Vertex-Quota-Remaining")).toBe("0");
+
+    // 3rd request hits 429 hard cap with Retry-After
+    const r3 = await worker.fetch(makePost(), env, mockCtx);
+    expect(r3.status).toBe(429);
+    expect(Number(r3.headers.get("Retry-After"))).toBeGreaterThan(0);
+    expect(r3.headers.get("X-Vertex-Quota-Remaining")).toBe("0");
+    const body3 = (await r3.json()) as Record<string, unknown>;
+    expect(body3.dailyCap).toBe(2);
+    expect(body3.used).toBe(2);
+
+    // Attempting to DELETE the quota DO via /api/status/:jobId must be rejected with 400
+    const attack = await worker.fetch(
+      new Request(`https://resume.superjeffc.com/api/status/${encodeURIComponent(VERTEX_QUOTA_DO_NAME)}`, {
+        method: "DELETE",
+      }),
+      env,
+      mockCtx
+    );
+    expect(attack.status).toBe(400);
+  });
+
+  it("treats VERTEX_DAILY_JOB_CAP=0 as an instant kill switch", async () => {
+    const env = createMockEnv({ VERTEX_DAILY_JOB_CAP: "0" });
+    const form = new FormData();
+    form.append("resume", new File(["%PDF-1.4 mock"], "alex_resume.pdf", { type: "application/pdf" }));
+
+    const res = await worker.fetch(
+      new Request("https://resume.superjeffc.com/api/?sync=true", { method: "POST", body: form }),
+      env,
+      mockCtx
+    );
+    expect(res.status).toBe(429);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.dailyCap).toBe(0);
   });
 
   it("delegates non-API GET requests to static ASSETS binding", async () => {
@@ -507,5 +636,38 @@ describe("ResumeJobDO background lifecycle", () => {
 
     expect(getDeleteAllCalls()).toBe(1);
     expect(await jobDo.getStatus()).toBeNull();
+  });
+
+  it("tracks daily Vertex AI job quota in SQLite, resets on next UTC day, refunds, and resists purge()", async () => {
+    const { state, getDeleteAllCalls } = createMockDurableObjectState();
+    const env = createMockEnv();
+    const quotaDo = new ResumeJobDO(state, env);
+
+    const day1 = Date.parse("2026-12-26T12:00:00Z");
+    const day2 = Date.parse("2026-12-27T00:05:00Z");
+
+    const q1 = await quotaDo.consumeVertexJobQuota(1, day1);
+    expect(q1.allowed).toBe(true);
+    expect(q1.used).toBe(1);
+    expect(q1.remaining).toBe(0);
+
+    const q2 = await quotaDo.consumeVertexJobQuota(1, day1 + 1000);
+    expect(q2.allowed).toBe(false);
+
+    // purge() must refuse to wipe an instance storing vertex_daily_quota rows
+    const purgeRes = await quotaDo.purge();
+    expect(purgeRes.purged).toBe(false);
+    expect(getDeleteAllCalls()).toBe(0);
+
+    // Refund re-opens slot
+    await quotaDo.refundVertexJobQuota(q1.dayKey, day1 + 2000);
+    expect((await quotaDo.getVertexJobQuotaStatus(1, day1 + 3000)).used).toBe(0);
+    expect((await quotaDo.consumeVertexJobQuota(1, day1 + 4000)).allowed).toBe(true);
+
+    // Next UTC day resets cleanly
+    const nextDay = await quotaDo.consumeVertexJobQuota(1, day2);
+    expect(nextDay.allowed).toBe(true);
+    expect(nextDay.dayKey).toBe("2026-12-27");
+    expect(nextDay.used).toBe(1);
   });
 });

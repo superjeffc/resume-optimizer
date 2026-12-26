@@ -37,7 +37,8 @@
   ],
   "vars": {
     "VERTEX_AI_MODEL": "gemini-3.8-flash",
-    "VERTEX_AI_LOCATION": "global"
+    "VERTEX_AI_LOCATION": "global",
+    "VERTEX_DAILY_JOB_CAP": "25"
   },
   "observability": {
     "enabled": true

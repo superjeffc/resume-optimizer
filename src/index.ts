@@ -9,6 +9,12 @@ import {
   getVertexAiDiagnostics,
   isVertexAiConfigured,
 } from "./vertex-ai";
+import {
+  parseVertexDailyCap,
+  VERTEX_QUOTA_DO_NAME,
+  type VertexDailyQuotaResult,
+  type VertexDailyQuotaStatus,
+} from "./vertex-quota";
 
 export { ResumeJobDO };
 export {
@@ -85,7 +91,7 @@ function extractJobIdFromUrl(url: URL): string {
 }
 
 export default {
-  async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const cleanPath = url.pathname.replace(/\/+$/, "") || "/";
 
@@ -97,12 +103,25 @@ export default {
     // 2. Health check endpoint
     if (request.method === "GET" && (cleanPath === "/health" || cleanPath === "/api/health")) {
       const diagnostics = getVertexAiDiagnostics(getVertexAiConfig(env));
+      const dailyJobCap = parseVertexDailyCap(env.VERTEX_DAILY_JOB_CAP);
+      let vertexDailyQuota: VertexDailyQuotaStatus | null = null;
+      if (env.RESUME_JOBS) {
+        try {
+          vertexDailyQuota = await env.RESUME_JOBS.getByName(
+            VERTEX_QUOTA_DO_NAME
+          ).getVertexJobQuotaStatus(dailyJobCap);
+        } catch {
+          vertexDailyQuota = null;
+        }
+      }
       return jsonResponse(
         {
           status: diagnostics.configured ? "ok" : "misconfigured",
           service: "superjeffc-resume",
           provider: "vertex-ai",
           backgroundJobs: Boolean(env.RESUME_JOBS),
+          dailyJobCap,
+          vertexDailyQuota,
           ...diagnostics,
         },
         diagnostics.configured ? 200 : 503,
@@ -219,6 +238,97 @@ export default {
         );
       }
 
+      // Enforce global daily Vertex AI optimization job cap across all modes (default DO, stream, sync)
+      const dailyJobCap = parseVertexDailyCap(env.VERTEX_DAILY_JOB_CAP);
+      let quota: VertexDailyQuotaResult | null = null;
+      const quotaStub = env.RESUME_JOBS
+        ? env.RESUME_JOBS.getByName(VERTEX_QUOTA_DO_NAME)
+        : null;
+
+      if (quotaStub) {
+        try {
+          quota = await quotaStub.consumeVertexJobQuota(dailyJobCap);
+        } catch (err) {
+          console.error(
+            JSON.stringify({
+              level: "error",
+              message: "Vertex AI daily quota check failed; failing closed to protect budget",
+              error: err instanceof Error ? err.message : String(err),
+            })
+          );
+          return jsonResponse(
+            { error: "Daily quota check temporarily unavailable. Please try again shortly." },
+            503,
+            { "Cache-Control": "no-store" }
+          );
+        }
+
+        if (!quota.allowed) {
+          console.warn(
+            JSON.stringify({
+              level: "warn",
+              message: "Daily Vertex AI resume optimization cap reached",
+              used: quota.used,
+              limit: quota.limit,
+              dayKey: quota.dayKey,
+              resetsAt: quota.resetsAt,
+            })
+          );
+          return jsonResponse(
+            {
+              error: "Daily résumé optimization limit reached. Resets at 00:00 UTC.",
+              dailyCap: quota.limit,
+              used: quota.used,
+              remaining: 0,
+              resetsAt: quota.resetsAt,
+            },
+            429,
+            {
+              "Cache-Control": "no-store",
+              "Retry-After": String(quota.retryAfterSeconds),
+              "X-Vertex-Quota-Used": String(quota.used),
+              "X-Vertex-Quota-Limit": String(quota.limit),
+              "X-Vertex-Quota-Remaining": "0",
+            }
+          );
+        }
+      } else if (dailyJobCap <= 0) {
+        return jsonResponse(
+          {
+            error: "Daily résumé optimization limit reached. Resets at 00:00 UTC.",
+            dailyCap: 0,
+            used: 0,
+            remaining: 0,
+          },
+          429,
+          { "Cache-Control": "no-store" }
+        );
+      }
+
+      const quotaHeaders: Record<string, string> = quota
+        ? {
+            "X-Vertex-Quota-Used": String(quota.used),
+            "X-Vertex-Quota-Limit": String(quota.limit),
+            "X-Vertex-Quota-Remaining": String(quota.remaining),
+          }
+        : {};
+
+      const scheduleQuotaRefund = (): void => {
+        if (!quotaStub || !quota) return;
+        ctx.waitUntil(
+          quotaStub.refundVertexJobQuota(quota.dayKey).catch((err) => {
+            console.error(
+              JSON.stringify({
+                level: "warn",
+                message: "Vertex AI daily quota refund failed",
+                dayKey: quota?.dayKey,
+                error: err instanceof Error ? err.message : String(err),
+              })
+            );
+          })
+        );
+      };
+
       const acceptHeader = request.headers.get("accept") || "";
       const wantsSync = url.searchParams.get("sync") === "true";
       const wantsStream =
@@ -262,6 +372,9 @@ export default {
 
               sendEvent({ type: "complete", ...result });
             } catch (err: unknown) {
+              if (err instanceof ClientInputError) {
+                scheduleQuotaRefund();
+              }
               const message = err instanceof Error ? err.message : String(err);
               console.error("Streaming optimization error:", message);
               sendEvent({ type: "error", error: message });
@@ -286,6 +399,7 @@ export default {
           status: 200,
           headers: {
             ...CORS_HEADERS,
+            ...quotaHeaders,
             "Content-Type": "application/x-ndjson; charset=utf-8",
             "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
@@ -303,9 +417,10 @@ export default {
             isPdf,
             jobDescription,
           });
-          return jsonResponse(result, 200, { "Cache-Control": "no-store" });
+          return jsonResponse(result, 200, { "Cache-Control": "no-store", ...quotaHeaders });
         } catch (err: unknown) {
           if (err instanceof ClientInputError) {
+            scheduleQuotaRefund();
             return jsonResponse({ error: err.message }, err.statusCode);
           }
           const message = err instanceof Error ? err.message : String(err);
@@ -341,10 +456,11 @@ export default {
             ...initialStatus,
           },
           202,
-          { "Cache-Control": "no-store" }
+          { "Cache-Control": "no-store", ...quotaHeaders }
         );
       } catch (err: unknown) {
         if (err instanceof ClientInputError) {
+          scheduleQuotaRefund();
           return jsonResponse({ error: err.message }, err.statusCode);
         }
         const message = err instanceof Error ? err.message : String(err);
